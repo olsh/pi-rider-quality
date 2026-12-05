@@ -1,14 +1,44 @@
 # pi-rider-quality
 
-A Pi Coding Agent extension intended to run JetBrains Rider's native Quality Hook at agent checkpoints. This bootstrap is a no-op: no Rider or MCP integration is implemented. See [AGENTS.md](AGENTS.md) for the design requirements and open questions.
+Runs JetBrains Rider’s native Quality Hook once per batch of successful Pi `edit` and `write` calls. Rider can reformat the files before inspecting them. Pi receives a compact, per-file diagnostic list and a re-read notice for files Rider changed, not the formatter diff or raw JSON.
+
+## Setup
+
+1. In Rider, open the solution and enable **Tools → MCP Server**. Leave the desired formatting and inspections enabled in Rider’s hook settings.
+2. Configure the local **Streamable HTTP** URL Rider provides under `rider_mcp` (or use an existing `rider` entry) in Pi’s `mcp.json`. Enable it and do not hide `post_edit_quality_check`. For example, replacing the port with Rider’s actual port:
+
+   ```json
+   {
+     "mcpServers": {
+       "rider_mcp": {
+         "url": "http://127.0.0.1:12345/stream",
+         "exposure": "deferred"
+       }
+     }
+   }
+   ```
+
+   Use `~/.pi/agent/mcp.json` or a trusted project’s `.pi/mcp.json`. `/mcp` should show Rider connected and offering `post_edit_quality_check`. Use the HTTP URL, not Rider’s stdio launcher; the extension never starts Rider or an MCP server.
+3. With Pi 1.8.0 and Node.js 22.19+ (24 LTS recommended), run `npm ci` and `pi install .` from this checkout. Start Pi in the open solution. If you use `--extension`, pass the directory (`pi -e /path/to/pi-rider-quality`), not a copy of `index.ts` by itself.
+
+By default Rider reports warnings and errors. Set `PI_RIDER_QUALITY=error` to request errors only, or `PI_RIDER_QUALITY=off` to disable the extension without disabling Rider’s other MCP tools. Start a new Pi process after changing this value.
+
+A clean result is silent. A formatting-only result records a re-read notice for the next model request without triggering one. Diagnostics let Pi continue the current task and repair the files; only subsequent modifications are rechecked. Files outside Pi’s working directory, arbitrary shell writes, and canceled runs are outside the check. The extension stays inactive when Rider MCP is unavailable.
+
+## Verified hook contract
+
+The installed Rider 2026.3.0.2 Codex and Claude Code plugin manifests both register `post_edit_quality_check` as a post-edit MCP hook. Actual Codex traces show blocking diagnostics delivered as context and separate failures when the MCP call did not complete. Claude Code traces show warning and formatting-only context; the runner records successful protocol JSON as stdout with exit code 0 even when the response carries an instruction. There is no shell subprocess contract for Pi to reproduce: Rider returns text inside an MCP result, with `isError` for invocation failures, `decision: "block"` and `reason` for diagnostics including errors, and `hookSpecificOutput.additionalContext` for warnings or clean/formatting notices. Rider’s output calls some warnings fixable but did not report automatically applying quick-fixes in the inspected runs. Formatter edits were reported explicitly with a diff and a re-read instruction.
+
+Live tests verified that the original hook accepts an `input` patch containing multiple absolute paths and context-only hunks. Rider reads the files from disk; the extension sends no source text and does not apply a patch. This checks the whole edited files, not just changed lines, and honors Rider’s formatting and inspection settings. Pi 1.8.0 exposes the MCP tool registry but does not expose tool execution from lifecycle event handlers. The extension uses that registry to gate a short-lived connection to the same existing local HTTP endpoint via Pi’s standalone MCP client. It does not use Code Mode or make auxiliary LLM calls.
 
 ## Development
-
-Use Node.js 24 LTS (the CI version). No Rider instance, MCP server, or credentials are needed.
 
 ```sh
 npm ci
 npm run typecheck
+npm test
 ```
 
-Pi loads `index.ts` directly through the `pi.extensions` package manifest; there is no separate JavaScript build.
+Pi loads `index.ts` directly; there is no separate build. The tests use a local protocol fixture, not Rider or an LLM.
+
+See [AGENTS.md](AGENTS.md) for the architectural requirements.

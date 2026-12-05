@@ -4,7 +4,7 @@
 
 Integrate JetBrains Rider's original Quality Hook with Pi Coding Agent. Keep the extension simple, maintainable, model-agnostic, and context-efficient. Favor native Pi APIs over additional infrastructure. Reuse the original hook rather than reimplementing it. Reduce context overhead without losing meaningful information and never make additional LLM calls.
 
-The bootstrap entry point is a no-op. Investigate the original hook and Pi APIs before implementing the integration.
+Investigate the original hook and Pi APIs before changing the integration. See [README.md](README.md#verified-hook-contract) for the verified protocol and lifecycle decisions.
 
 ## Rider availability
 
