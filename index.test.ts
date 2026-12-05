@@ -23,6 +23,12 @@ test("Rider Quality Hook lifecycle and full MCP feedback", async t => {
     throw error;
   });
   await writeFile(join(tmp, "outside.cs"), "fixture");
+  const sibling = join(tmp, "PROJECT WITH SPACES");
+  const caseDistinctSibling = await mkdir(sibling).then(() => true, error => {
+    if (error?.code === "EEXIST") return false;
+    throw error;
+  });
+  if (caseDistinctSibling) await writeFile(join(sibling, "outside.cs"), "fixture");
 
   const calls: { name: string; arguments: Record<string, unknown> }[] = [];
   let payload: object = {};
@@ -62,12 +68,13 @@ test("Rider Quality Hook lifecycle and full MCP feedback", async t => {
   }
 
   let exposure: string | undefined = "deferred";
+  let registeredUrl: string | undefined;
   let trusted = true;
   const handlers = new Map<string, (event: unknown, ctx: ExtensionContext) => unknown>();
   const pi = {
     on: (name: string, handler: (event: unknown, ctx: ExtensionContext) => unknown) => { handlers.set(name, handler); },
     getAllTools: () => exposure ? [{ name: "mcp__rider_mcp__post_edit_quality_check", exposure }] : [],
-    getMcpServers: () => [],
+    getMcpServers: () => registeredUrl ? [{ name: "rider_mcp", config: { url: registeredUrl } }] : [],
   } as unknown as ExtensionAPI;
   extension(pi);
   const ctx = { cwd, isProjectTrusted: () => trusted } as ExtensionContext;
@@ -104,6 +111,26 @@ test("Rider Quality Hook lifecycle and full MCP feedback", async t => {
     await configure(url);
   });
 
+  await t.test("never invokes a conflicting registration or a hook hidden on disk", async () => {
+    const requestCount = requests.length;
+    registeredUrl = new URL("/different-rider", url).href;
+    handlers.get("session_start")?.({ reason: "reload" }, ctx);
+    write("A.cs");
+    assert.equal(await settle(), undefined);
+    assert.equal(requests.length, requestCount);
+    registeredUrl = undefined;
+    handlers.get("session_start")?.({ reason: "reload" }, ctx);
+
+    const localConfig = join(cwd, ".pi", "mcp.json");
+    for (const toolExposure of [{ post_edit_quality_check: "hidden" }, { "post_edit_*": "hidden" }]) {
+      await writeFile(localConfig, JSON.stringify({ mcpServers: { rider_mcp: { toolExposure } } }));
+      write("A.cs");
+      assert.equal(await settle(), undefined);
+      assert.equal(requests.length, requestCount);
+    }
+    await rm(localConfig);
+  });
+
   await t.test("batches edits made before discovery and keeps diagnostics beyond the JS call argument limit", async () => {
     const warning = "- A.cs:9:12 [WEAK WARNING] RID123 Unused local";
     const count = 140_000;
@@ -122,6 +149,7 @@ test("Rider Quality Hook lifecycle and full MCP feedback", async t => {
     write("ignored.cs", true);
     write("B.cs", false, "bash");
     write("../outside.cs");
+    if (caseDistinctSibling) write(join(sibling, "outside.cs"));
     write("missing.cs");
     assert.equal(calls.length, 0);
     const settled = await settle();
@@ -184,13 +212,28 @@ test("Rider Quality Hook lifecycle and full MCP feedback", async t => {
     assert.match(String(entry.content), /B\.cs:\n- 2:5 \[WARNING\] Name does not match rule/);
     assert.doesNotMatch(String(entry.content), /fixable warning\(s\) found|already match/);
 
-    payload = hookOutput("Rider post-edit check: 1 fixable warning(s) found.\n- B.cs:2 [WARNING] No column provided");
+    payload = hookOutput([
+      "Rider post-edit check: 3 fixable warning(s) found.",
+      "- A.cs:1:9 [WARNING] A warning",
+      "- B.cs:2 [WARNING] No column provided",
+      "- B.cs:2 [WARNING] No column provided",
+    ].join("\n"));
+    write("A.cs");
     write("B.cs");
     const withoutColumn = await settle();
     assert.equal(withoutColumn?.continue, true);
     const warning = withoutColumn.entries?.[1];
     assert.equal(warning?.type, "custom_message");
-    assert.match(String(warning.content), /B\.cs:2 \[WARNING\] No column provided/);
+    assert.match(String(warning.content), /A\.cs:\n- 1:9 \[WARNING\] A warning\nB\.cs:\n- 2 \[WARNING\] No column provided/);
+    assert.equal(String(warning.content).match(/No column provided/g)?.length, 1);
+
+    payload = hookOutput("Rider post-edit check: 1 fixable warning(s) found.\n- [WARNING] No location provided");
+    write("A.cs");
+    const withoutLocation = await settle();
+    assert.equal(withoutLocation?.continue, true);
+    const unlocated = withoutLocation.entries?.[1];
+    assert.equal(unlocated?.type, "custom_message");
+    assert.match(String(unlocated.content), /\[WARNING\] No location provided/);
     handlers.clear();
     process.env.PI_RIDER_QUALITY = "off";
     extension(pi);

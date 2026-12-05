@@ -8,6 +8,7 @@ import { McpClient, StreamableHttpTransport, validateMcpServerConfig, type CallT
 
 const hook = "post_edit_quality_check";
 const servers = ["rider_mcp", "rider"];
+const exposures = new Set(["codemode", "codemode-deferred", "deferred", "direct", "hidden"]);
 const customType = "rider-quality";
 const formatterNotice = "The solution code style changed the edited file(s); re-read them before making further edits.";
 
@@ -28,6 +29,22 @@ function readServers(dir: string): ObjectValue | undefined {
   } catch { return undefined; }
 }
 
+function hookEndpoint(name: string, raw: unknown): string | undefined {
+  const validated = validateMcpServerConfig(name, raw);
+  if (validated.kind !== "http") return;
+  const { config } = validated;
+  const tools = object(config.toolExposure);
+  if (config.exposure !== undefined && (typeof config.exposure !== "string" || !exposures.has(config.exposure))) return;
+  if (config.toolExposure !== undefined && (!tools || Object.values(tools).some(value => typeof value !== "string" || !exposures.has(value)))) return;
+  // Match Pi's precedence: an exact override, then the first matching wildcard, then server exposure.
+  const hookExposure = tools?.[hook] ?? Object.entries(tools ?? {}).find(([pattern]) =>
+    pattern.includes("*") && new RegExp(`^${pattern.split("*").map(part => part.replace(/[.*+?^${}()|[\]\\]/g, "\\$&")).join(".*")}$`).test(hook),
+  )?.[1] ?? config.exposure;
+  if (hookExposure === "hidden" || config.enabled === false || (config.headers && Object.keys(config.headers).length > 0) || config.auth || config.oauth || config.bearerTokenEnvVar) return;
+  const url = new URL(config.url);
+  if (url.protocol === "http:" && ["localhost", "127.0.0.1", "[::1]"].includes(url.hostname) && !url.username && !url.password) return url.href;
+}
+
 // Pi exposes discovered tool names, but not the associated clients. Snapshot endpoints at the
 // same session boundary where Pi loads MCP configuration. A freshly read URL is not necessarily
 // the URL that offered the already-registered hook.
@@ -36,7 +53,6 @@ function configuredEndpoints(pi: ExtensionAPI, ctx: ExtensionContext): Map<strin
   const project = ctx.isProjectTrusted() ? readServers(join(ctx.cwd, CONFIG_DIR_NAME)) : undefined;
   const registered = pi.getMcpServers();
   const endpoints = new Map<string, string>();
-  const exposures = new Set(["codemode", "codemode-deferred", "deferred", "direct", "hidden"]);
   for (const name of servers) {
     // Pi maps hyphens to underscores in tool names. Do not guess if another name maps here.
     if (name === "rider_mcp" && (global?.["rider-mcp"] || project?.["rider-mcp"] || registered.some(s => s.name === "rider-mcp"))) continue;
@@ -44,17 +60,11 @@ function configuredEndpoints(pi: ExtensionAPI, ctx: ExtensionContext): Map<strin
     const local = object(project?.[name]);
     const override = local && !("url" in local || "command" in local || "type" in local);
     if (override && (!base || Object.keys(local).some(key => !["enabled", "exposure", "toolExposure"].includes(key)))) continue;
-    const raw = override ? { ...base, ...local } : local ?? base ?? registered.find(s => s.name === name)?.config;
-    if (!raw) continue;
-    const validated = validateMcpServerConfig(name, raw);
-    if (validated.kind !== "http") continue;
-    const { config } = validated;
-    const tools = object(config.toolExposure);
-    if (config.exposure !== undefined && (typeof config.exposure !== "string" || !exposures.has(config.exposure))) continue;
-    if (config.toolExposure !== undefined && (!tools || Object.values(tools).some(value => typeof value !== "string" || !exposures.has(value)))) continue;
-    if (config.enabled === false || (config.headers && Object.keys(config.headers).length > 0) || config.auth || config.oauth || config.bearerTokenEnvVar) continue;
-    const url = new URL(config.url);
-    if (url.protocol === "http:" && ["localhost", "127.0.0.1", "[::1]"].includes(url.hostname) && !url.username && !url.password) endpoints.set(name, url.href);
+    const fileConfig = override ? { ...base, ...local } : local ?? base;
+    const registeredConfig = registered.find(s => s.name === name)?.config;
+    const url = hookEndpoint(name, fileConfig ?? registeredConfig);
+    if (fileConfig && registeredConfig && url !== hookEndpoint(name, registeredConfig)) continue;
+    if (url) endpoints.set(name, url);
   }
   return endpoints;
 }
@@ -80,11 +90,11 @@ const pathKey = (path: string) => sep === "\\" ? slash(path).toLowerCase() : pat
 
 async function workspaceFiles(cwd: string, paths: string[]): Promise<string[]> {
   const files = new Set<string>();
+  const prefix = cwd.endsWith(sep) ? cwd : `${cwd}${sep}`;
   for (const path of paths) {
     const file = await realpath(path).catch(() => undefined);
-    if (!file || /[\r\n]/.test(file)) continue;
-    const rel = relative(cwd, file);
-    if (!rel || rel === ".." || rel.startsWith(`..${sep}`) || isAbsolute(rel)) continue;
+    // Both paths are canonical. Node's Windows relative() would case-fold distinct siblings.
+    if (!file || !file.startsWith(prefix) || /[\r\n]/.test(file)) continue;
     if ((await stat(file).catch(() => undefined))?.isFile()) files.add(file);
   }
   return [...files].sort();
@@ -108,6 +118,7 @@ function feedback(result: CallToolResult, cwd: string, paths: readonly string[])
   if (result.isError) return;
   const changed = new Set<string>();
   const diagnostics = new Map<string, Set<string>>();
+  const pathLabels = new Map<string, string>();
   const notes = new Set<string>();
   let blocked = false;
   let warningSummary: string | undefined;
@@ -146,11 +157,16 @@ function feedback(result: CallToolResult, cwd: string, paths: readonly string[])
         current = undefined;
       }
       for (const line of body.split(/\r?\n/)) {
-        const diagnostic = /^- (.+?):(\d+):(\d+) (\[[^\]]+\](?: .*)?)$/.exec(line);
+        const diagnostic = /^- (.+?):(\d+)(?::(\d+))? (\[[^\]]+\](?: .*)?)$/.exec(line);
         if (diagnostic) {
           flushDiagnostic();
           const [, path, row, column, message] = diagnostic;
-          current = { path: displayPath(cwd, matchFile(path, paths) ?? path), text: `${row}:${column} ${message}` };
+          let label = pathLabels.get(path);
+          if (label === undefined) {
+            label = displayPath(cwd, matchFile(path, paths) ?? path);
+            pathLabels.set(path, label);
+          }
+          current = { path: label, text: `${column ? `${row}:${column}` : row} ${message}` };
           continue;
         }
         if (/^Also \d+ fixable warning\(s\):$/.test(line.trim())) {
