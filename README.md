@@ -18,7 +18,7 @@ Runs JetBrains Rider’s native Quality Hook once per batch of successful Pi `ed
    }
    ```
 
-   Use `~/.pi/agent/mcp.json` or a trusted project’s `.pi/mcp.json`. `/mcp` should show Rider connected and offering `post_edit_quality_check`. Use the HTTP URL, not Rider’s stdio launcher; the extension never starts Rider or an MCP server.
+   Use `~/.pi/agent/mcp.json` or a trusted project’s `.pi/mcp.json`. `/mcp` should show Rider connected and offering `post_edit_quality_check`. Use the HTTP URL, not Rider’s stdio launcher; the extension never starts Rider or an MCP server. Reload Pi after changing the Rider endpoint.
 3. With Pi 1.8.0 and Node.js 22.19+ (24 LTS recommended), run `npm ci` and `pi install .` from this checkout. Start Pi in the open solution. If you use `--extension`, pass the directory (`pi -e /path/to/pi-rider-quality`), not a copy of `index.ts` by itself.
 
 By default Rider reports warnings and errors. Set `PI_RIDER_QUALITY=error` to request errors only, or `PI_RIDER_QUALITY=off` to disable the extension without disabling Rider’s other MCP tools. Start a new Pi process after changing this value.

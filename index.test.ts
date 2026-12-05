@@ -18,12 +18,18 @@ test("Rider Quality Hook lifecycle and full MCP feedback", async t => {
   await mkdir(join(cwd, ".pi"), { recursive: true });
   await mkdir(agentDir);
   await Promise.all(["A.cs", "B.cs"].map(file => writeFile(join(cwd, file), "fixture")));
+  const caseDistinct = await writeFile(join(cwd, "a.cs"), "fixture", { flag: "wx" }).then(() => true, error => {
+    if (error?.code === "EEXIST") return false;
+    throw error;
+  });
   await writeFile(join(tmp, "outside.cs"), "fixture");
 
   const calls: { name: string; arguments: Record<string, unknown> }[] = [];
   let payload: object = {};
   let isError = false;
+  const requests: string[] = [];
   const server = createServer(async (req, res) => {
+    requests.push(req.url ?? "");
     let body = "";
     for await (const chunk of req) body += chunk;
     const request = JSON.parse(body);
@@ -46,7 +52,8 @@ test("Rider Quality Hook lifecycle and full MCP feedback", async t => {
   const address = server.address();
   assert.ok(address && typeof address !== "string");
   const url = `http://127.0.0.1:${address.port}/stream`;
-  await writeFile(join(agentDir, "mcp.json"), JSON.stringify({ mcpServers: { rider_mcp: { url } } }));
+  const configure = (endpoint: string) => writeFile(join(agentDir, "mcp.json"), JSON.stringify({ mcpServers: { rider_mcp: { url: endpoint, headers: {} } } }));
+  await configure(url);
 
   for (const [key, value] of Object.entries({ PI_CODING_AGENT_DIR: agentDir, PI_RIDER_QUALITY: "warning" })) {
     const prior = process.env[key];
@@ -64,6 +71,7 @@ test("Rider Quality Hook lifecycle and full MCP feedback", async t => {
   } as unknown as ExtensionAPI;
   extension(pi);
   const ctx = { cwd, isProjectTrusted: () => trusted } as ExtensionContext;
+  handlers.get("session_start")?.({ reason: "startup" }, ctx);
   const write = (path: string, isError = false, toolName = "write") => handlers.get("tool_result")?.({ toolName, input: { path }, isError }, ctx);
   const priorEntry = { type: "custom", customType: "another-extension" };
   const settle = (outcome = "completed") => handlers.get("agent_before_settle")?.({ entries: [priorEntry], outcome }, ctx) as Promise<AgentBeforeSettleEventResult | undefined>;
@@ -87,16 +95,29 @@ test("Rider Quality Hook lifecycle and full MCP feedback", async t => {
     calls.length = 0;
   });
 
-  await t.test("batches unique edits and writes; keeps all diagnostics and drops the formatter diff", async () => {
+  await t.test("does not connect to a URL that changed after Pi loaded its MCP configuration", async () => {
+    const requestCount = requests.length;
+    await configure(new URL("/different-rider", url).href);
+    write("A.cs");
+    assert.equal(await settle(), undefined);
+    assert.equal(requests.length, requestCount);
+    await configure(url);
+  });
+
+  await t.test("batches edits made before discovery and keeps diagnostics beyond the JS call argument limit", async () => {
     const warning = "- A.cs:9:12 [WEAK WARNING] RID123 Unused local";
-    const many = Array.from({ length: 500 }, (_, i) => `- B.cs:${i + 1}:1 [ERROR] Test diagnostic number ${i} with enough text to exceed Pi's normal MCP output limit`);
+    const count = 140_000;
+    const many = Array.from({ length: count }, (_, i) => `- B.cs:${i + 1}:1 [ERROR] Test diagnostic number ${i}`);
     payload = { decision: "block", reason: [
-      " The solution code style changed the edited file(s); re-read them before making further edits. Rider code analysis found 500 error(s) that must be fixed:",
+      ` The solution code style changed the edited file(s); re-read them before making further edits. Rider code analysis found ${count} error(s) that must be fixed:`,
       ...many, "Also 2 fixable warning(s):", warning, warning,
       "Formatter diff:", `--- a/${join(cwd, "A.cs").replaceAll("\\", "/")}`, `+++ b/${join(cwd, "A.cs").replaceAll("\\", "/")}`, "@@ -1 +1 @@", "-formatter source", "+not context",
     ].join("\n") };
+    exposure = undefined;
     write("A.cs");
     write(join(cwd, "A.cs"), false, "edit");
+    exposure = "deferred";
+    if (caseDistinct) write("a.cs");
     write("B.cs", false, "edit");
     write("ignored.cs", true);
     write("B.cs", false, "bash");
@@ -108,8 +129,9 @@ test("Rider Quality Hook lifecycle and full MCP feedback", async t => {
     assert.equal(calls[0].name, "post_edit_quality_check");
     assert.equal(calls[0].arguments.min_severity, "warning");
     const input = String(calls[0].arguments.input);
-    assert.equal(input.match(/\*\*\* Update File:/g)?.length, 2);
+    assert.equal(input.match(/\*\*\* Update File:/g)?.length, caseDistinct ? 3 : 2);
     assert.match(input, /A\.cs\n@@\n context/);
+    if (caseDistinct) assert.match(input, /a\.cs\n@@\n context/);
     assert.match(input, /B\.cs\n@@\n context/);
     assert.equal(settled?.continue, true);
     assert.deepEqual(settled.entries?.[0], priorEntry);
@@ -119,7 +141,7 @@ test("Rider Quality Hook lifecycle and full MCP feedback", async t => {
     assert.match(content, /Rider changed: A\.cs\. Re-read/);
     assert.match(content, /A\.cs:\n- 9:12 \[WEAK WARNING\] RID123 Unused local/);
     assert.equal(content.match(/RID123/g)?.length, 1);
-    assert.equal(content.match(/Test diagnostic number /g)?.length, 500);
+    assert.equal(content.match(/Test diagnostic number /g)?.length, count);
     assert.doesNotMatch(content, /formatter source|not context|Formatter diff:/);
     assert.equal(await settle(), undefined);
   });
@@ -161,6 +183,14 @@ test("Rider Quality Hook lifecycle and full MCP feedback", async t => {
     assert.equal(entry?.type, "custom_message");
     assert.match(String(entry.content), /B\.cs:\n- 2:5 \[WARNING\] Name does not match rule/);
     assert.doesNotMatch(String(entry.content), /fixable warning\(s\) found|already match/);
+
+    payload = hookOutput("Rider post-edit check: 1 fixable warning(s) found.\n- B.cs:2 [WARNING] No column provided");
+    write("B.cs");
+    const withoutColumn = await settle();
+    assert.equal(withoutColumn?.continue, true);
+    const warning = withoutColumn.entries?.[1];
+    assert.equal(warning?.type, "custom_message");
+    assert.match(String(warning.content), /B\.cs:2 \[WARNING\] No column provided/);
     handlers.clear();
     process.env.PI_RIDER_QUALITY = "off";
     extension(pi);

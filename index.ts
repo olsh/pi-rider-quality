@@ -1,9 +1,10 @@
-import { readFile, realpath, stat } from "node:fs/promises";
+import { readFileSync } from "node:fs";
+import { realpath, stat } from "node:fs/promises";
 import { homedir } from "node:os";
 import { isAbsolute, join, relative, resolve, sep } from "node:path";
 import { fileURLToPath } from "node:url";
 import { CONFIG_DIR_NAME, getAgentDir, type ExtensionAPI, type ExtensionContext } from "@earendil-works/pi-coding-agent";
-import { McpClient, StreamableHttpTransport, type CallToolResult } from "@earendil-works/pi-mcp";
+import { McpClient, StreamableHttpTransport, validateMcpServerConfig, type CallToolResult } from "@earendil-works/pi-mcp";
 
 const hook = "post_edit_quality_check";
 const servers = ["rider_mcp", "rider"];
@@ -20,27 +21,42 @@ function parse(text: string): ObjectValue | undefined {
   try { return object(JSON.parse(text)); } catch { return undefined; }
 }
 
-async function readServers(dir: string): Promise<ObjectValue | undefined> {
-  const text = await readFile(join(dir, "mcp.json"), "utf8").catch(() => "");
-  return object(parse(text.replace(/^\uFEFF/, ""))?.mcpServers);
+function readServers(dir: string): ObjectValue | undefined {
+  try {
+    const text = readFileSync(join(dir, "mcp.json"), "utf8");
+    return object(parse(text.replace(/^\uFEFF/, ""))?.mcpServers);
+  } catch { return undefined; }
 }
 
-// Pi exposes the discovered tools, but event contexts cannot call them or access their clients.
-// Use the same configured local HTTP endpoint; never spawn a process or redirect a hook call.
-async function endpoint(pi: ExtensionAPI, ctx: ExtensionContext, available: readonly string[]): Promise<URL | undefined> {
-  const global = await readServers(getAgentDir());
-  const project = ctx.isProjectTrusted() ? await readServers(join(ctx.cwd, CONFIG_DIR_NAME)) : undefined;
-  for (const name of available) {
+// Pi exposes discovered tool names, but not the associated clients. Snapshot endpoints at the
+// same session boundary where Pi loads MCP configuration. A freshly read URL is not necessarily
+// the URL that offered the already-registered hook.
+function configuredEndpoints(pi: ExtensionAPI, ctx: ExtensionContext): Map<string, string> {
+  const global = readServers(getAgentDir());
+  const project = ctx.isProjectTrusted() ? readServers(join(ctx.cwd, CONFIG_DIR_NAME)) : undefined;
+  const registered = pi.getMcpServers();
+  const endpoints = new Map<string, string>();
+  const exposures = new Set(["codemode", "codemode-deferred", "deferred", "direct", "hidden"]);
+  for (const name of servers) {
+    // Pi maps hyphens to underscores in tool names. Do not guess if another name maps here.
+    if (name === "rider_mcp" && (global?.["rider-mcp"] || project?.["rider-mcp"] || registered.some(s => s.name === "rider-mcp"))) continue;
     const base = object(global?.[name]);
     const local = object(project?.[name]);
     const override = local && !("url" in local || "command" in local || "type" in local);
-    const config = override ? { ...base, ...local } : local ?? base ?? object(pi.getMcpServers().find(s => s.name === name)?.config);
-    if (!config || config.enabled === false || typeof config.url !== "string" || config.headers || config.auth || config.oauth || config.bearerTokenEnvVar) continue;
-    try {
-      const url = new URL(config.url);
-      if (url.protocol === "http:" && ["localhost", "127.0.0.1", "[::1]"].includes(url.hostname) && !url.username && !url.password) return url;
-    } catch { /* invalid configuration */ }
+    if (override && (!base || Object.keys(local).some(key => !["enabled", "exposure", "toolExposure"].includes(key)))) continue;
+    const raw = override ? { ...base, ...local } : local ?? base ?? registered.find(s => s.name === name)?.config;
+    if (!raw) continue;
+    const validated = validateMcpServerConfig(name, raw);
+    if (validated.kind !== "http") continue;
+    const { config } = validated;
+    const tools = object(config.toolExposure);
+    if (config.exposure !== undefined && (typeof config.exposure !== "string" || !exposures.has(config.exposure))) continue;
+    if (config.toolExposure !== undefined && (!tools || Object.values(tools).some(value => typeof value !== "string" || !exposures.has(value)))) continue;
+    if (config.enabled === false || (config.headers && Object.keys(config.headers).length > 0) || config.auth || config.oauth || config.bearerTokenEnvVar) continue;
+    const url = new URL(config.url);
+    if (url.protocol === "http:" && ["localhost", "127.0.0.1", "[::1]"].includes(url.hostname) && !url.username && !url.password) endpoints.set(name, url.href);
   }
+  return endpoints;
 }
 
 function availableServers(pi: ExtensionAPI): string[] {
@@ -63,22 +79,25 @@ const slash = (path: string) => sep === "\\" ? path.replaceAll("\\", "/") : path
 const pathKey = (path: string) => sep === "\\" ? slash(path).toLowerCase() : path;
 
 async function workspaceFiles(cwd: string, paths: string[]): Promise<string[]> {
-  const files = new Map<string, string>();
+  const files = new Set<string>();
   for (const path of paths) {
     const file = await realpath(path).catch(() => undefined);
     if (!file || /[\r\n]/.test(file)) continue;
     const rel = relative(cwd, file);
     if (!rel || rel === ".." || rel.startsWith(`..${sep}`) || isAbsolute(rel)) continue;
-    if ((await stat(file).catch(() => undefined))?.isFile()) files.set(pathKey(file), file);
+    if ((await stat(file).catch(() => undefined))?.isFile()) files.add(file);
   }
-  return [...files.values()].sort();
+  return [...files].sort();
 }
 
 function matchFile(path: string, paths: readonly string[]): string | undefined {
-  const key = pathKey(path);
-  if (isAbsolute(path)) return paths.find(file => pathKey(file) === key);
-  const matches = paths.filter(file => pathKey(file).endsWith(`/${key}`));
-  return matches.length === 1 ? matches[0] : undefined;
+  const absolute = isAbsolute(path);
+  const match = (file: string, key: string) => absolute ? file === key : file.endsWith(`/${key}`);
+  const exact = paths.filter(file => match(slash(file), slash(path)));
+  if (exact.length === 1) return exact[0];
+  if (exact.length || sep !== "\\") return;
+  const folded = paths.filter(file => match(pathKey(file), pathKey(path)));
+  if (folded.length === 1) return folded[0];
 }
 
 function displayPath(cwd: string, path: string): string {
@@ -91,6 +110,7 @@ function feedback(result: CallToolResult, cwd: string, paths: readonly string[])
   const diagnostics = new Map<string, Set<string>>();
   const notes = new Set<string>();
   let blocked = false;
+  let warningSummary: string | undefined;
 
   for (const block of result.content) {
     if (block.type !== "text") continue;
@@ -102,6 +122,7 @@ function feedback(result: CallToolResult, cwd: string, paths: readonly string[])
       blocked ||= payload.decision === "block";
       const separator = /^Formatter diff:[ \t]*\r?$/m.exec(text);
       const body = separator ? text.slice(0, separator.index) : text;
+      warningSummary ??= /^[ \t]*(?:Rider post-edit check:|Also) [1-9]\d* fixable warning\(s\)(?: found\.|:)/m.exec(body)?.[0].trim();
       if (separator || body.includes(formatterNotice)) {
         let identified = false;
         let ambiguous = false;
@@ -150,15 +171,17 @@ function feedback(result: CallToolResult, cwd: string, paths: readonly string[])
     }
   }
 
-  const actionable = blocked || diagnostics.size > 0;
+  const actionable = blocked || diagnostics.size > 0 || warningSummary !== undefined;
   if (!actionable && changed.size === 0) return;
   const lines = ["Rider Quality Hook"];
   if (changed.size) lines.push(`Rider changed: ${[...changed].sort().join(", ")}. Re-read these files before editing them again.`);
   if (actionable) lines.push("Fix the reported issues before finishing.");
   for (const file of [...diagnostics.keys()].sort()) {
-    lines.push(`${file}:`, ...[...diagnostics.get(file)!].sort().map(diagnostic => `- ${diagnostic}`));
+    lines.push(`${file}:`);
+    for (const diagnostic of [...diagnostics.get(file)!].sort()) lines.push(`- ${diagnostic}`);
   }
-  lines.push(...notes);
+  if (warningSummary && !diagnostics.size && !notes.size) lines.push(warningSummary);
+  for (const note of notes) lines.push(note);
   return { content: lines.join("\n"), actionable };
 }
 
@@ -190,10 +213,12 @@ export default function (pi: ExtensionAPI): void {
   if (mode === "off") return;
   const minSeverity = mode === "error" ? "error" : "warning";
   const modified = new Set<string>();
+  let sessionEndpoints = new Map<string, string>();
+
+  pi.on("session_start", (_event, ctx) => { sessionEndpoints = configuredEndpoints(pi, ctx); });
 
   pi.on("tool_result", (event, ctx) => {
-    if (event.isError || (event.toolName !== "edit" && event.toolName !== "write") || typeof event.input.path !== "string") return;
-    if (!availableServers(pi).length) return;
+    if (!sessionEndpoints.size || event.isError || (event.toolName !== "edit" && event.toolName !== "write") || typeof event.input.path !== "string") return;
     try { modified.add(resolveEditPath(event.input.path, ctx.cwd)); } catch { /* invalid path */ }
   });
 
@@ -204,12 +229,13 @@ export default function (pi: ExtensionAPI): void {
     if (event.outcome !== "completed" || ctx.signal?.aborted) return;
     const available = availableServers(pi);
     if (!available.length) return;
-    const url = await endpoint(pi, ctx, available);
-    if (!url) return;
     const cwd = await realpath(ctx.cwd).catch(() => ctx.cwd);
     const files = await workspaceFiles(cwd, paths);
     if (!files.length || ctx.signal?.aborted) return;
-    const result = await check(url, cwd, files, minSeverity, ctx.signal);
+    const current = configuredEndpoints(pi, ctx);
+    const name = availableServers(pi).find(server => current.has(server) && current.get(server) === sessionEndpoints.get(server));
+    if (!name) return;
+    const result = await check(new URL(sessionEndpoints.get(name)!), cwd, files, minSeverity, ctx.signal);
     if (!result) return;
     return {
       entries: [...event.entries, { type: "custom_message", customType, content: result.content, display: false }],
@@ -218,5 +244,5 @@ export default function (pi: ExtensionAPI): void {
   });
 
   pi.on("agent_settled", () => { modified.clear(); });
-  pi.on("session_shutdown", () => { modified.clear(); });
+  pi.on("session_shutdown", () => { modified.clear(); sessionEndpoints.clear(); });
 }
