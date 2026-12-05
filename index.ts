@@ -1,4 +1,5 @@
-import { readFileSync } from "node:fs";
+import { createHash } from "node:crypto";
+import { createReadStream, readFileSync } from "node:fs";
 import { realpath, stat } from "node:fs/promises";
 import { homedir } from "node:os";
 import { isAbsolute, join, relative, resolve, sep } from "node:path";
@@ -117,7 +118,9 @@ function displayPath(cwd: string, path: string): string {
 function feedback(result: CallToolResult, cwd: string, paths: readonly string[]) {
   if (result.isError) return;
   const changed = new Set<string>();
+  const possiblyChanged = new Set<string>();
   const diagnostics = new Map<string, Set<string>>();
+  const unlocated = new Set<string>();
   const pathLabels = new Map<string, string>();
   const notes = new Set<string>();
   let blocked = false;
@@ -143,17 +146,21 @@ function feedback(result: CallToolResult, cwd: string, paths: readonly string[])
           identified = true;
           changed.add(displayPath(cwd, file));
         }
-        if (!identified || ambiguous) for (const path of paths) changed.add(displayPath(cwd, path));
+        if (!identified || ambiguous) for (const path of paths) possiblyChanged.add(displayPath(cwd, path));
       }
 
       // Strip only known summaries and boilerplate; keep diagnostic text and unfamiliar notes.
       // Between diagnostic bullets, continuation lines belong to the diagnostic above them.
-      let current: { path: string; text: string } | undefined;
+      let current: { path?: string; text: string } | undefined;
       function flushDiagnostic() {
         if (!current) return;
-        const group = diagnostics.get(current.path) ?? new Set<string>();
-        group.add(current.text.trimEnd());
-        diagnostics.set(current.path, group);
+        const detail = current.text.trimEnd();
+        if (current.path === undefined) unlocated.add(detail);
+        else {
+          const group = diagnostics.get(current.path) ?? new Set<string>();
+          group.add(detail);
+          diagnostics.set(current.path, group);
+        }
         current = undefined;
       }
       for (const line of body.split(/\r?\n/)) {
@@ -167,6 +174,12 @@ function feedback(result: CallToolResult, cwd: string, paths: readonly string[])
             pathLabels.set(path, label);
           }
           current = { path: label, text: `${column ? `${row}:${column}` : row} ${message}` };
+          continue;
+        }
+        const withoutLocation = /^- (\[[^\]]+\](?: .*)?)$/.exec(line);
+        if (withoutLocation) {
+          flushDiagnostic();
+          current = { text: withoutLocation[1] };
           continue;
         }
         if (/^Also \d+ fixable warning\(s\):$/.test(line.trim())) {
@@ -187,22 +200,38 @@ function feedback(result: CallToolResult, cwd: string, paths: readonly string[])
     }
   }
 
-  const actionable = blocked || diagnostics.size > 0 || warningSummary !== undefined;
-  if (!actionable && changed.size === 0) return;
+  const actionable = blocked || diagnostics.size > 0 || unlocated.size > 0 || warningSummary !== undefined;
+  for (const path of changed) possiblyChanged.delete(path);
+  if (!actionable && !changed.size && !possiblyChanged.size) return;
   const lines = ["Rider Quality Hook"];
-  if (changed.size) lines.push(`Rider changed: ${[...changed].sort().join(", ")}. Re-read these files before editing them again.`);
+  if (changed.size) lines.push(`Rider changed: ${[...changed].sort().join(", ")}.`);
+  if (possiblyChanged.size) lines.push(`Rider may have changed: ${[...possiblyChanged].sort().join(", ")}.`);
+  if (changed.size || possiblyChanged.size) lines[lines.length - 1] += " Re-read these files before editing them again.";
   if (actionable) lines.push("Fix the reported issues before finishing.");
   for (const file of [...diagnostics.keys()].sort()) {
     lines.push(`${file}:`);
     for (const diagnostic of [...diagnostics.get(file)!].sort()) lines.push(`- ${diagnostic}`);
   }
-  if (warningSummary && !diagnostics.size && !notes.size) lines.push(warningSummary);
+  if (unlocated.size) {
+    lines.push("No location:");
+    for (const diagnostic of [...unlocated].sort()) lines.push(`- ${diagnostic}`);
+  }
+  if (warningSummary && !diagnostics.size && !unlocated.size && !notes.size) lines.push(warningSummary);
   for (const note of notes) lines.push(note);
   return { content: lines.join("\n"), actionable };
 }
 
+async function fingerprint(file: string, signal?: AbortSignal): Promise<string | undefined> {
+  try {
+    const hash = createHash("sha256");
+    for await (const chunk of createReadStream(file, { signal })) hash.update(chunk);
+    return hash.digest("hex");
+  } catch { return undefined; }
+}
+
 async function check(url: URL, cwd: string, paths: string[], minSeverity: "warning" | "error", signal?: AbortSignal) {
   const client = new McpClient({ name: "pi-rider-quality", version: "0.1.0", connectTimeoutMs: 3_000 });
+  const before = new Map<string, string>();
   try {
     await client.connect(new StreamableHttpTransport({
       url,
@@ -214,14 +243,27 @@ async function check(url: URL, cwd: string, paths: string[], minSeverity: "warni
     // Rider parses this only for paths. An Update File needs a hunk; a context-only hunk neither
     // supplies source nor limits inspections to added lines. Absolute paths also work in subdirs.
     const input = ["*** Begin Patch", ...paths.flatMap(path => [`*** Update File: ${slash(path)}`, "@@", " context"]), "*** End Patch"].join("\n");
+    // Capture only hashes, and only after Rider has answered the handshake. If the call loses its
+    // response after formatting, a changed fingerprint still tells Pi to discard its stale view.
+    for (const path of paths) {
+      if (signal?.aborted) return;
+      const hash = await fingerprint(path, signal);
+      if (hash !== undefined) before.set(path, hash);
+    }
+    if (signal?.aborted) return;
     const result = await client.callTool(hook, { input, rootFolder: cwd, min_severity: minSeverity, timeout: 30_000 }, { signal, timeoutMs: 32_000 });
-    return feedback(result, cwd, paths);
+    if (!result.isError) return feedback(result, cwd, paths);
   } catch {
     // An unavailable IDE or transport must not interrupt Pi or inject error chatter.
-    return;
   } finally {
     await client.close().catch(() => {});
   }
+  const changed: string[] = [];
+  for (const [path, hash] of before) if (await fingerprint(path) !== hash) changed.push(displayPath(cwd, path));
+  if (changed.length) return {
+    content: `Rider Quality Hook\nFiles changed while Rider was checking: ${changed.sort().join(", ")}. Re-read these files before editing them again.`,
+    actionable: false,
+  };
 }
 
 export default function (pi: ExtensionAPI): void {

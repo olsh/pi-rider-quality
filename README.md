@@ -23,7 +23,7 @@ Runs JetBrains Rider’s native Quality Hook once per batch of successful Pi `ed
 
 By default Rider reports warnings and errors. Set `PI_RIDER_QUALITY=error` to request errors only, or `PI_RIDER_QUALITY=off` to disable the extension without disabling Rider’s other MCP tools. Start a new Pi process after changing this value.
 
-A clean result is silent. A formatting-only result records a re-read notice for the next model request without triggering one. Diagnostics let Pi continue the current task and repair the files; only subsequent modifications are rechecked. Files outside Pi’s working directory, arbitrary shell writes, and canceled runs are outside the check. The extension stays inactive when Rider MCP is unavailable.
+A clean result is silent. A formatting-only result records a re-read notice for the next model request without triggering one. If a dispatched hook loses its response, temporary content fingerprints let Pi warn about files that changed during the check. Diagnostics let Pi continue the current task and repair the files; only subsequent modifications are rechecked. Files outside Pi’s working directory, arbitrary shell writes, and canceled runs are outside the check. The extension stays inactive when Rider MCP is unavailable.
 
 ## Verified hook contract
 

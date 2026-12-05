@@ -33,6 +33,7 @@ test("Rider Quality Hook lifecycle and full MCP feedback", async t => {
   const calls: { name: string; arguments: Record<string, unknown> }[] = [];
   let payload: object = {};
   let isError = false;
+  let dropResponse: "changed" | "unchanged" | undefined;
   const requests: string[] = [];
   const server = createServer(async (req, res) => {
     requests.push(req.url ?? "");
@@ -45,6 +46,11 @@ test("Rider Quality Hook lifecycle and full MCP feedback", async t => {
       result = { protocolVersion: "2025-11-25", serverInfo: { name: "JetBrains Rider MCP Server", version: "2026.3.0.2" }, capabilities: { tools: {} } };
     } else if (request.method === "tools/call") {
       calls.push(request.params);
+      if (dropResponse) {
+        if (dropResponse === "changed") await writeFile(join(cwd, "B.cs"), "formatted fixture");
+        res.destroy();
+        return;
+      }
       result = { isError, content: [{ type: "text", text: JSON.stringify(payload) }] };
     } else {
       res.writeHead(500).end();
@@ -183,7 +189,8 @@ test("Rider Quality Hook lifecycle and full MCP feedback", async t => {
     assert.equal(settled?.continue, undefined);
     const entry = settled?.entries?.[1];
     assert.equal(entry?.type, "custom_message");
-    assert.match(String(entry.content), /Rider changed: B\.cs\. Re-read/);
+    assert.match(String(entry.content), /Rider may have changed: B\.cs\. Re-read/);
+    assert.doesNotMatch(String(entry.content), /Rider changed: B\.cs/);
   });
 
   await t.test("clean and unavailable results are silent; an aborted run leaves no pending files", async () => {
@@ -199,6 +206,22 @@ test("Rider Quality Hook lifecycle and full MCP feedback", async t => {
     handlers.get("agent_settled")?.({ aborted: true }, ctx);
     assert.equal(await settle(), undefined);
     assert.equal(calls.length, 6);
+  });
+
+  await t.test("a lost response preserves re-read advice only for affected files", async () => {
+    dropResponse = "changed";
+    write("A.cs");
+    write("B.cs");
+    const settled = await settle();
+    assert.equal(settled?.continue, undefined);
+    const entry = settled?.entries?.[1];
+    assert.equal(entry?.type, "custom_message");
+    assert.match(String(entry.content), /Files changed while Rider was checking: B\.cs\. Re-read/);
+    assert.doesNotMatch(String(entry.content), /A\.cs/);
+    dropResponse = "unchanged";
+    write("B.cs");
+    assert.equal(await settle(), undefined);
+    dropResponse = undefined;
   });
 
   await t.test("warnings alone request a repair pass; off registers no hooks", async () => {
@@ -227,13 +250,19 @@ test("Rider Quality Hook lifecycle and full MCP feedback", async t => {
     assert.match(String(warning.content), /A\.cs:\n- 1:9 \[WARNING\] A warning\nB\.cs:\n- 2 \[WARNING\] No column provided/);
     assert.equal(String(warning.content).match(/No column provided/g)?.length, 1);
 
-    payload = hookOutput("Rider post-edit check: 1 fixable warning(s) found.\n- [WARNING] No location provided");
+    payload = hookOutput([
+      "Rider post-edit check: 3 fixable warning(s) found.",
+      "- A.cs:1:9 [WARNING] A warning",
+      "- [WARNING] No location provided", "  Additional details",
+      "- [WARNING] No location provided", "  Additional details",
+    ].join("\n"));
     write("A.cs");
     const withoutLocation = await settle();
     assert.equal(withoutLocation?.continue, true);
     const unlocated = withoutLocation.entries?.[1];
     assert.equal(unlocated?.type, "custom_message");
-    assert.match(String(unlocated.content), /\[WARNING\] No location provided/);
+    assert.match(String(unlocated.content), /A\.cs:\n- 1:9 \[WARNING\] A warning\nNo location:\n- \[WARNING\] No location provided\n  Additional details/);
+    assert.equal(String(unlocated.content).match(/No location provided/g)?.length, 1);
     handlers.clear();
     process.env.PI_RIDER_QUALITY = "off";
     extension(pi);
