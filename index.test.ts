@@ -205,8 +205,11 @@ test("Rider Quality Hook lifecycle and full MCP feedback", async t => {
     assert.equal(settled?.continue, undefined);
     const entry = settled?.entries?.[1];
     assert.equal(entry?.type, "custom_message");
-    assert.match(String(entry.content), /Rider may have changed: B\.cs\. Re-read/);
-    assert.doesNotMatch(String(entry.content), /Rider changed: B\.cs/);
+    assert.equal(entry.content, [
+      "Rider Quality Hook",
+      "Rider changed: B.cs. Re-read these files before editing them again.",
+      "Preserve Rider's formatting when making further edits.",
+    ].join("\n"));
   });
 
   await t.test("clean and unavailable results are silent; an aborted run leaves no pending files", async () => {
@@ -354,7 +357,7 @@ test("Rider Quality Hook lifecycle and full MCP feedback", async t => {
     assert.equal((await shell("git add B.cs; git.exe commit -m 'format; tests'", "powershell"))?.block, true);
     const content = report(turnEnd());
     assert.match(content, /Rider changed: B\.cs\. Re-read/);
-    assert.match(content, /restage the affected files/);
+    assert.match(content, /Preserve Rider's formatting.*\nReview and restage the affected files/);
     assert.doesNotMatch(content, /Fix the reported issues|fixable warning\(s\)|WEAK WARNING|Unused local|Formatter diff/);
     assert.equal(await settle(), undefined);
     assert.equal(calls.length, count + 1);
@@ -547,6 +550,32 @@ test("Rider Quality Hook lifecycle and full MCP feedback", async t => {
     assert.equal(await settle(), undefined);
     assert.equal(calls.length, count + 3);
     assert.match(String(calls.at(-1)?.arguments.input), /B\.cs/);
+  });
+
+  await t.test("uses Rider's clean formatting report to name only the files in the diff", async () => {
+    const notice = "Rider post-edit check passed: no problems found at 'warning' severity or above. The solution code style changed the edited file(s); re-read them before making further edits.";
+    const file = join(cwd, "B.cs").replaceAll("\\", "/");
+    payload = hookOutput([notice, "Formatter diff:", `--- a/${file}`, `+++ b/${file}`, "@@ -214,1 +214,2 @@", "-before", "+after", "+more"].join("\n"));
+    write("A.cs");
+    write("B.cs");
+    const settled = await settle();
+    assert.equal(settled?.continue, undefined);
+    assert.equal(report(settled), [
+      "Rider Quality Hook",
+      "Rider changed: B.cs. Re-read these files before editing them again.",
+      "Preserve Rider's formatting when making further edits.",
+    ].join("\n"));
+
+    payload = hookOutput(notice);
+    write("A.cs");
+    write("B.cs");
+    const withoutDiff = await settle();
+    assert.equal(withoutDiff?.continue, undefined);
+    assert.equal(report(withoutDiff), [
+      "Rider Quality Hook",
+      "Rider reported formatting changes without identifying every changed file. Re-read the checked files before editing them again: A.cs, B.cs.",
+      "Preserve Rider's formatting when making further edits.",
+    ].join("\n"));
   });
 
   await t.test("off registers no hooks", () => {

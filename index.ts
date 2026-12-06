@@ -180,7 +180,7 @@ function displayPath(cwd: string, path: string): string {
 function feedback(result: CallToolResult, cwd: string, paths: readonly string[]) {
   if (result.isError) return;
   const changed = new Set<string>();
-  const possiblyChanged = new Set<string>();
+  let needsBatchReread = false;
   const diagnostics = new Map<string, Set<string>>();
   const unlocated = new Set<string>();
   const pathLabels = new Map<string, string>();
@@ -211,16 +211,19 @@ function feedback(result: CallToolResult, cwd: string, paths: readonly string[])
       const separator = /^Formatter diff:[ \t]*\r?$/m.exec(text);
       const body = separator ? text.slice(0, separator.index) : text;
       reportedWarningSummary ??= /^[ \t]*(?:Rider post-edit check:|Also) [1-9]\d* fixable warning\(s\)(?: found\.|:)/m.exec(body)?.[0].trim();
-      if (separator || body.includes(formatterNotice)) {
-        let identified = false;
-        let ambiguous = false;
-        for (const match of (separator ? text.slice(separator.index) : "").matchAll(/^--- a\/.+\r?\n\+\+\+ b\/(.+)\r?$/gm)) {
+      let hasDiffPaths = false;
+      if (separator) {
+        for (const match of text.slice(separator.index).matchAll(/^--- a\/.+\r?\n\+\+\+ b\/(.+)\r?$/gm)) {
+          hasDiffPaths = true;
           const file = matchFile(match[1].trimEnd(), paths);
-          if (!file) { ambiguous = true; continue; }
-          identified = true;
-          changed.add(displayPath(cwd, file));
+          if (file) changed.add(displayPath(cwd, file));
+          else needsBatchReread = true;
         }
-        if (!identified || ambiguous) for (const path of paths) possiblyChanged.add(displayPath(cwd, path));
+      }
+      if (!hasDiffPaths && body.includes(formatterNotice)) {
+        // Rider confirmed a change. With only one checked file, no diff is needed to name it.
+        if (paths.length === 1) changed.add(displayPath(cwd, paths[0]));
+        else needsBatchReread = true;
       }
 
       // Strip only known summaries and boilerplate; keep diagnostic text and unfamiliar notes.
@@ -287,12 +290,16 @@ function feedback(result: CallToolResult, cwd: string, paths: readonly string[])
   }
 
   const actionable = blocked || diagnostics.size > 0 || unlocated.size > 0 || warningSummary !== undefined;
-  for (const path of changed) possiblyChanged.delete(path);
-  if (!actionable && !changed.size && !possiblyChanged.size) return unavailable ? undefined : {};
+  const filesChanged = changed.size > 0 || needsBatchReread;
+  if (!actionable && !filesChanged) return unavailable ? undefined : {};
   const lines = ["Rider Quality Hook"];
   if (changed.size) lines.push(`Rider changed: ${[...changed].sort().join(", ")}.`);
-  if (possiblyChanged.size) lines.push(`Rider may have changed: ${[...possiblyChanged].sort().join(", ")}.`);
-  if (changed.size || possiblyChanged.size) lines[lines.length - 1] += " Re-read these files before editing them again.";
+  if (needsBatchReread) {
+    lines.push(`Rider reported formatting changes without identifying every changed file. Re-read the checked files before editing them again: ${paths.map(path => displayPath(cwd, path)).sort().join(", ")}.`);
+  } else if (filesChanged) {
+    lines[lines.length - 1] += " Re-read these files before editing them again.";
+  }
+  if (filesChanged) lines.push("Preserve Rider's formatting when making further edits.");
   if (actionable) lines.push("Fix the reported issues before finishing.");
   for (const file of [...diagnostics.keys()].sort()) {
     lines.push(`${file}:`);
@@ -305,7 +312,7 @@ function feedback(result: CallToolResult, cwd: string, paths: readonly string[])
   const summary = errorSummary ?? warningSummary;
   if (summary && !diagnostics.size && !unlocated.size && !notes.size) lines.push(summary);
   for (const note of notes) lines.push(note);
-  return { feedback: { content: lines.join("\n"), actionable, changed: changed.size > 0 || possiblyChanged.size > 0 } };
+  return { feedback: { content: lines.join("\n"), actionable, changed: filesChanged } };
 }
 
 async function fingerprint(file: string, signal?: AbortSignal): Promise<string | undefined> {
