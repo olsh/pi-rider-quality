@@ -269,16 +269,16 @@ test("Rider Quality Hook lifecycle and full MCP feedback", async t => {
     payload = hookOutput([
       "Rider post-edit check: 3 fixable warning(s) found.",
       "- A.cs:1:9 [WARNING] A warning",
-      "- [WARNING] No location provided", "  Additional details",
-      "- [WARNING] No location provided", "  Additional details",
+      "- [WARNING] See A.cs:12 [WEAK WARNING] for context", "  Additional details",
+      "- [WARNING] See A.cs:12 [WEAK WARNING] for context", "  Additional details",
     ].join("\n"));
     write("A.cs");
     const withoutLocation = await settle();
     assert.equal(withoutLocation?.continue, true);
     const unlocated = withoutLocation.entries?.[1];
     assert.equal(unlocated?.type, "custom_message");
-    assert.match(String(unlocated.content), /A\.cs:\n- 1:9 \[WARNING\] A warning\nNo location:\n- \[WARNING\] No location provided\n  Additional details/);
-    assert.equal(String(unlocated.content).match(/No location provided/g)?.length, 1);
+    assert.match(String(unlocated.content), /A\.cs:\n- 1:9 \[WARNING\] A warning\nNo location:\n- \[WARNING\] See A\.cs:12 \[WEAK WARNING\] for context\n  Additional details/);
+    assert.equal(String(unlocated.content).match(/for context/g)?.length, 1);
   });
 
   await t.test("weak warnings alone are silent at settle and before commit", async () => {
@@ -296,6 +296,24 @@ test("Rider Quality Hook lifecycle and full MCP feedback", async t => {
     assert.equal(turnEnd(), undefined);
     assert.equal(await settle(), undefined);
     assert.equal(calls.length, count + 3);
+  });
+
+  await t.test("filtering weak warnings preserves Rider's blocking fallback", async () => {
+    const header = "Rider code analysis found 1 error(s) that must be fixed:";
+    const error = "Analysis error: invalid declaration in A.cs";
+    const weakWarning = "- A.cs:9:12 [WEAK WARNING] Unused local";
+    for (const [result, expected] of [
+      [{ decision: "block", reason: error, ...hookOutput(`Rider post-edit check: 1 fixable warning(s) found.\n${weakWarning}`) }, error],
+      [{ decision: "block", reason: `${header}\n${error}\nAlso 1 fixable warning(s):\n${weakWarning}` }, error],
+      [{ decision: "block", reason: `${header}\nAlso 1 fixable warning(s):\n${weakWarning}` }, header],
+    ] as const) {
+      payload = result;
+      write("A.cs");
+      assert.equal((await shell("git commit -m blocked"))?.block, true);
+      const content = report(turnEnd());
+      assert.ok(content.includes(expected), content);
+      assert.doesNotMatch(content, /WEAK WARNING|Unused local|fixable warning\(s\)/);
+    }
   });
 
   await t.test("blocks the Skull-style compound command before staging or committing and reports once per batch", async () => {

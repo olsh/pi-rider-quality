@@ -188,6 +188,8 @@ function feedback(result: CallToolResult, cwd: string, paths: readonly string[])
   let blocked = false;
   let unavailable = false;
   let warningSummary: string | undefined;
+  let errorSummary: string | undefined;
+  const errorSummaryPattern = /Rider code analysis found [1-9]\d* error\(s\) that must be fixed:/;
 
   for (const block of result.content) {
     if (block.type !== "text") continue;
@@ -196,6 +198,8 @@ function feedback(result: CallToolResult, cwd: string, paths: readonly string[])
     const additionalContext = object(payload.hookSpecificOutput)?.additionalContext;
     let reportedBlock = false;
     let reportedWarningSummary: string | undefined;
+    let reportedErrorSummary: string | undefined;
+    let reportedNotes = false;
     let filteredWeakWarning = false;
     for (const text of new Set([payload.reason, additionalContext])) {
       if (typeof text !== "string" || !text.trim()) continue;
@@ -235,6 +239,12 @@ function feedback(result: CallToolResult, cwd: string, paths: readonly string[])
         current = undefined;
       }
       for (const line of body.split(/\r?\n/)) {
+        const withoutLocation = /^- (\[[^\]]+\](?: .*)?)$/.exec(line);
+        if (withoutLocation) {
+          flushDiagnostic();
+          current = { text: withoutLocation[1] };
+          continue;
+        }
         const diagnostic = /^- (.+?):(\d+)(?::(\d+))? (\[[^\]]+\](?: .*)?)$/.exec(line);
         if (diagnostic) {
           flushDiagnostic();
@@ -247,12 +257,6 @@ function feedback(result: CallToolResult, cwd: string, paths: readonly string[])
           current = { path: label, location: column ? `${row}:${column}` : row, text: message };
           continue;
         }
-        const withoutLocation = /^- (\[[^\]]+\](?: .*)?)$/.exec(line);
-        if (withoutLocation) {
-          flushDiagnostic();
-          current = { text: withoutLocation[1] };
-          continue;
-        }
         if (/^Also \d+ fixable warning\(s\):$/.test(line.trim())) {
           flushDiagnostic();
           continue;
@@ -261,19 +265,24 @@ function feedback(result: CallToolResult, cwd: string, paths: readonly string[])
           current.text += `\n${line}`;
           continue;
         }
+        reportedErrorSummary ??= errorSummaryPattern.exec(line)?.[0];
         const detail = line.trim()
           .replace(formatterNotice, "")
           .replace(/^Rider post-edit check(?: passed: no problems found .*?severity or above\.|: \d+ fixable warning\(s\) found\.)\s*/, "")
-          .replace(/(?:The edited file\(s\) already match the solution code style\.|Reformatting was skipped\.|Rider code analysis found \d+ error\(s\) that must be fixed:)/g, "").trim();
-        if (detail) notes.add(detail);
+          .replace(errorSummaryPattern, "")
+          .replace(/(?:The edited file\(s\) already match the solution code style\.|Reformatting was skipped\.)/g, "").trim();
+        if (detail) {
+          notes.add(detail);
+          reportedNotes = true;
+        }
       }
       flushDiagnostic();
     }
-    // A summary or block flag can count filtered warnings. Use these fallbacks only
-    // when there was nothing to filter in this payload.
-    if (!filteredWeakWarning) {
-      blocked ||= reportedBlock;
-      warningSummary ??= reportedWarningSummary;
+    // Do not let an aggregate warning count keep a weak-only report actionable.
+    if (!filteredWeakWarning) warningSummary ??= reportedWarningSummary;
+    if (reportedBlock && (!filteredWeakWarning || reportedNotes || reportedErrorSummary)) {
+      blocked = true;
+      errorSummary ??= reportedErrorSummary;
     }
   }
 
@@ -293,7 +302,8 @@ function feedback(result: CallToolResult, cwd: string, paths: readonly string[])
     lines.push("No location:");
     for (const diagnostic of [...unlocated].sort()) lines.push(`- ${diagnostic}`);
   }
-  if (warningSummary && !diagnostics.size && !unlocated.size && !notes.size) lines.push(warningSummary);
+  const summary = errorSummary ?? warningSummary;
+  if (summary && !diagnostics.size && !unlocated.size && !notes.size) lines.push(summary);
   for (const note of notes) lines.push(note);
   return { feedback: { content: lines.join("\n"), actionable, changed: changed.size > 0 || possiblyChanged.size > 0 } };
 }
