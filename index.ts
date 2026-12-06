@@ -94,13 +94,16 @@ function hasGitCommit(command: string, powershell: boolean): boolean {
       continue;
     }
     if (char === escape) { i++; continue; }
-    if ((char === "$" && next === "(") || (!powershell && (char === "`" || (!quote && char === "$" && next === "'")))) return false;
+    if ((char === "$" && (next === "(" || (!powershell && (next === "{" || (!quote && next === "'"))))) ||
+        (!powershell && char === "`")) return false;
     if (quote) {
       if (char === quote) quote = "";
       continue;
     }
+    // Bash's standalone `{` groups commands, but src/{A,B}.cs is an ordinary argument.
     if ((char === "<" && (next === "<" || (powershell && next === "#"))) ||
-        (powershell && char === "@" && (next === "'" || next === '"')) || char === "(" || char === "{") return false;
+        (powershell && char === "@" && (next === "'" || next === '"')) || char === "(" ||
+        (char === "{" && (powershell || /[\s;&|<>]/.test(next ?? " ")))) return false;
     if (char === '"' || char === "'") {
       quote = char;
     } else if (char === "#" && (i === 0 || /[ \t;&|\r\n]/.test(command[i - 1]))) {
@@ -286,9 +289,7 @@ async function connectRider(url: URL, signal?: AbortSignal) {
   await client.close().catch(() => {});
 }
 
-async function check(url: URL, cwd: string, paths: string[], minSeverity: "warning" | "error", signal?: AbortSignal) {
-  const client = await connectRider(url, signal);
-  if (!client) return;
+async function check(client: McpClient, cwd: string, paths: string[], minSeverity: "warning" | "error", onDispatch: () => void, signal?: AbortSignal) {
   const before = new Map<string, string>();
   try {
     // Rider parses this only for paths. An Update File needs a hunk; a context-only hunk neither
@@ -302,6 +303,7 @@ async function check(url: URL, cwd: string, paths: string[], minSeverity: "warni
       if (hash !== undefined) before.set(path, hash);
     }
     if (signal?.aborted) return;
+    onDispatch();
     const result = await client.callTool(hook, { input, rootFolder: cwd, min_severity: minSeverity, timeout: 30_000 }, { signal, timeoutMs: 32_000 });
     if (!result.isError) return feedback(result, cwd, paths);
   } catch {
@@ -324,6 +326,7 @@ export default function (pi: ExtensionAPI): void {
   const minSeverity = mode === "error" ? "error" : "warning";
   const modified = new Set<string>();
   const unfinishedEdits = new Set<string>();
+  const commits = new Map<string, { done: Promise<void>; release: () => void }>();
   let sessionEndpoints = new Map<string, string>();
   let commitCheck: Promise<ToolCallEventResult | undefined> | undefined;
   let commitFeedback: string | undefined;
@@ -339,21 +342,28 @@ export default function (pi: ExtensionAPI): void {
   }
 
   async function checkPending(url: URL, ctx: ExtensionContext) {
+    if (!modified.size) return;
     const paths = [...modified];
-    modified.clear();
+    const consume = () => { for (const path of paths) modified.delete(path); };
     const cwd = await realpath(ctx.cwd).catch(() => ctx.cwd);
     const files = await workspaceFiles(cwd, paths);
-    if (files.length) return check(url, cwd, files, minSeverity, ctx.signal);
+    if (!files.length) { consume(); return; }
+    if (activeEndpoint(ctx)?.href !== url.href) return;
+    const client = await connectRider(url, ctx.signal);
+    if (client) return check(client, cwd, files, minSeverity, consume, ctx.signal);
   }
 
   async function beforeCommit(url: URL, ctx: ExtensionContext): Promise<ToolCallEventResult | undefined> {
     if (unfinishedEdits.size) {
-      // In parallel mode, commit preflight can run before sibling edit/write tools start.
-      // Confirm the IDE is reachable without checking or changing files mid-edit.
+      // Pi's tool registry may outlive a connection. Check the live tool list rather than
+      // running the formatter while edits in this batch haven't finished.
       const client = await connectRider(url, ctx.signal);
       if (!client) return;
+      const tools = await client.listTools({ signal: ctx.signal, timeoutMs: 3_000 }).catch(() => []);
       await client.close().catch(() => {});
-      if (!ctx.signal?.aborted) return { block: true, reason: "Commit deferred until pending edit/write calls finish. Retry the commit separately." };
+      if (tools.some(tool => tool.name === hook) && activeEndpoint(ctx)?.href === url.href) {
+        return { block: true, reason: "Commit deferred until pending edit/write calls finish. Retry the commit separately." };
+      }
       return;
     }
     const result = await checkPending(url, ctx);
@@ -364,6 +374,8 @@ export default function (pi: ExtensionAPI): void {
 
   function clearTurn() {
     unfinishedEdits.clear();
+    for (const { release } of commits.values()) release();
+    commits.clear();
     commitCheck = undefined;
     commitFeedback = undefined;
   }
@@ -383,6 +395,8 @@ export default function (pi: ExtensionAPI): void {
 
   pi.on("tool_execution_end", event => {
     if (isEdit(event.toolName)) unfinishedEdits.delete(event.toolCallId);
+    commits.get(event.toolCallId)?.release();
+    commits.delete(event.toolCallId);
   });
 
   pi.on("tool_result", (event, ctx) => {
@@ -391,12 +405,21 @@ export default function (pi: ExtensionAPI): void {
   });
 
   pi.on("tool_call", (event, ctx) => {
-    if (!commitCheck && !modified.size && !unfinishedEdits.size) return;
-    if (event.toolName !== "bash" && event.toolName !== "powershell") return;
+    if (event.parentToolCallId && isEdit(event.toolName) && commits.size && activeEndpoint(ctx)) {
+      // Nested calls arrive individually, so a commit can preflight before the edit is
+      // announced. Let later nested edits start only after already-preflighted commits finish.
+      // Never wait in a top-level edit preflight: Pi preflights the whole batch before execution.
+      const earlier = [...commits].filter(([id]) => !event.toolCallId.startsWith(`${id}/`));
+      return Promise.all(earlier.map(([, commit]) => commit.done)).then(() => undefined);
+    }
+    if (!sessionEndpoints.size || (event.toolName !== "bash" && event.toolName !== "powershell")) return;
     if (typeof event.input.command !== "string" || !hasGitCommit(event.input.command, event.toolName === "powershell")) return;
-    if (!commitCheck) {
-      const url = activeEndpoint(ctx);
-      if (!url) return;
+    const url = activeEndpoint(ctx);
+    if (!url) return;
+    let release!: () => void;
+    const done = new Promise<void>(resolve => { release = resolve; });
+    commits.set(event.toolCallId, { done, release });
+    if (!commitCheck && (unfinishedEdits.size || modified.size)) {
       // Share a deferral across sibling commits (including nested calls), but don't reuse a
       // clean result after a later, sequential edit and commit in the same assistant turn.
       commitCheck = beforeCommit(url, ctx).then(result => {
