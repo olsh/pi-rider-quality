@@ -194,16 +194,19 @@ function feedback(result: CallToolResult, cwd: string, paths: readonly string[])
     const payload = parse(block.text);
     if (!payload) continue;
     const additionalContext = object(payload.hookSpecificOutput)?.additionalContext;
+    let reportedBlock = false;
+    let reportedWarningSummary: string | undefined;
+    let filteredWeakWarning = false;
     for (const text of new Set([payload.reason, additionalContext])) {
       if (typeof text !== "string" || !text.trim()) continue;
       if (text.trimStart().startsWith("IDE quality-check unavailable:")) {
         unavailable = true;
         continue;
       }
-      blocked ||= payload.decision === "block";
+      reportedBlock ||= payload.decision === "block";
       const separator = /^Formatter diff:[ \t]*\r?$/m.exec(text);
       const body = separator ? text.slice(0, separator.index) : text;
-      warningSummary ??= /^[ \t]*(?:Rider post-edit check:|Also) [1-9]\d* fixable warning\(s\)(?: found\.|:)/m.exec(body)?.[0].trim();
+      reportedWarningSummary ??= /^[ \t]*(?:Rider post-edit check:|Also) [1-9]\d* fixable warning\(s\)(?: found\.|:)/m.exec(body)?.[0].trim();
       if (separator || body.includes(formatterNotice)) {
         let identified = false;
         let ambiguous = false;
@@ -218,14 +221,15 @@ function feedback(result: CallToolResult, cwd: string, paths: readonly string[])
 
       // Strip only known summaries and boilerplate; keep diagnostic text and unfamiliar notes.
       // Between diagnostic bullets, continuation lines belong to the diagnostic above them.
-      let current: { path?: string; text: string } | undefined;
+      let current: { path?: string; location?: string; text: string } | undefined;
       function flushDiagnostic() {
         if (!current) return;
         const detail = current.text.trimEnd();
-        if (current.path === undefined) unlocated.add(detail);
+        if (detail.startsWith("[WEAK WARNING]")) filteredWeakWarning = true;
+        else if (current.path === undefined) unlocated.add(detail);
         else {
           const group = diagnostics.get(current.path) ?? new Set<string>();
-          group.add(detail);
+          group.add(`${current.location} ${detail}`);
           diagnostics.set(current.path, group);
         }
         current = undefined;
@@ -240,7 +244,7 @@ function feedback(result: CallToolResult, cwd: string, paths: readonly string[])
             label = displayPath(cwd, matchFile(path, paths) ?? path);
             pathLabels.set(path, label);
           }
-          current = { path: label, text: `${column ? `${row}:${column}` : row} ${message}` };
+          current = { path: label, location: column ? `${row}:${column}` : row, text: message };
           continue;
         }
         const withoutLocation = /^- (\[[^\]]+\](?: .*)?)$/.exec(line);
@@ -264,6 +268,12 @@ function feedback(result: CallToolResult, cwd: string, paths: readonly string[])
         if (detail) notes.add(detail);
       }
       flushDiagnostic();
+    }
+    // A summary or block flag can count filtered warnings. Use these fallbacks only
+    // when there was nothing to filter in this payload.
+    if (!filteredWeakWarning) {
+      blocked ||= reportedBlock;
+      warningSummary ??= reportedWarningSummary;
     }
   }
 

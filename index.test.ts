@@ -152,12 +152,14 @@ test("Rider Quality Hook lifecycle and full MCP feedback", async t => {
   });
 
   await t.test("batches edits made before discovery and keeps diagnostics beyond the JS call argument limit", async () => {
-    const warning = "- A.cs:9:12 [WEAK WARNING] RID123 Unused local";
+    const warning = "- A.cs:9:12 [WARNING] RID123 Prefer a simpler expression";
     const count = 140_000;
     const many = Array.from({ length: count }, (_, i) => `- B.cs:${i + 1}:1 [ERROR] Test diagnostic number ${i}`);
     payload = { decision: "block", reason: [
       ` The solution code style changed the edited file(s); re-read them before making further edits. Rider code analysis found ${count} error(s) that must be fixed:`,
-      ...many, "Also 2 fixable warning(s):", warning, warning,
+      ...many, "Also 4 fixable warning(s):", warning, warning,
+      "- A.cs:10:1 [WEAK WARNING] Weak warning with a location", "  More weak warning details",
+      "- [WEAK WARNING] Weak warning without a location",
       "Formatter diff:", `--- a/${join(cwd, "A.cs").replaceAll("\\", "/")}`, `+++ b/${join(cwd, "A.cs").replaceAll("\\", "/")}`, "@@ -1 +1 @@", "-formatter source", "+not context",
     ].join("\n") };
     exposure = undefined;
@@ -187,10 +189,10 @@ test("Rider Quality Hook lifecycle and full MCP feedback", async t => {
     assert.equal(entry?.type, "custom_message");
     const content = String(entry.content);
     assert.match(content, /Rider changed: A\.cs\. Re-read/);
-    assert.match(content, /A\.cs:\n- 9:12 \[WEAK WARNING\] RID123 Unused local/);
+    assert.match(content, /A\.cs:\n- 9:12 \[WARNING\] RID123 Prefer a simpler expression/);
     assert.equal(content.match(/RID123/g)?.length, 1);
     assert.equal(content.match(/Test diagnostic number /g)?.length, count);
-    assert.doesNotMatch(content, /formatter source|not context|Formatter diff:/);
+    assert.doesNotMatch(content, /weak warning|No location:|fixable warning\(s\)|formatter source|not context|Formatter diff:/i);
     assert.equal(await settle(), undefined);
   });
 
@@ -279,6 +281,23 @@ test("Rider Quality Hook lifecycle and full MCP feedback", async t => {
     assert.equal(String(unlocated.content).match(/No location provided/g)?.length, 1);
   });
 
+  await t.test("weak warnings alone are silent at settle and before commit", async () => {
+    const count = calls.length;
+    const weakWarnings = "Rider post-edit check: 1 fixable warning(s) found.\n- A.cs:9:12 [WEAK WARNING] Unused local";
+    for (payload of [hookOutput(weakWarnings), { decision: "block", reason: weakWarnings }]) {
+      write("A.cs");
+      assert.equal(await settle(), undefined);
+    }
+    assert.equal(calls.length, count + 2);
+
+    payload = hookOutput("Rider post-edit check: 1 fixable warning(s) found.\n- [WEAK WARNING] Unused local");
+    write("A.cs");
+    assert.equal(await shell("git commit -m weak-only"), undefined);
+    assert.equal(turnEnd(), undefined);
+    assert.equal(await settle(), undefined);
+    assert.equal(calls.length, count + 3);
+  });
+
   await t.test("blocks the Skull-style compound command before staging or committing and reports once per batch", async () => {
     const count = calls.length;
     const command = `git diff --check && git add -- src/{A,B}.cs "\${files[@]}" && git commit -m "Show crest blockers; include 'details'"`;
@@ -310,15 +329,15 @@ test("Rider Quality Hook lifecycle and full MCP feedback", async t => {
     assert.doesNotMatch(String(calls.at(-1)?.arguments.input), /A\.cs/);
   });
 
-  await t.test("defers for formatting alone so the commit can include Rider's changes", async () => {
+  await t.test("defers for formatting even when every diagnostic is filtered", async () => {
     const count = calls.length;
-    payload = hookOutput("Rider post-edit check passed: no problems found at 'warning' severity or above. The solution code style changed the edited file(s); re-read them before making further edits.\nFormatter diff:\n--- a/bot/B.cs\n+++ b/B.cs\n@@ -1 +1 @@\n-before\n+after");
+    payload = hookOutput("Rider post-edit check: 1 fixable warning(s) found. The solution code style changed the edited file(s); re-read them before making further edits.\n- B.cs:1:1 [WEAK WARNING] Unused local\nFormatter diff:\n--- a/bot/B.cs\n+++ b/B.cs\n@@ -1 +1 @@\n-before\n+after");
     write("B.cs");
     assert.equal((await shell("git add B.cs; git.exe commit -m 'format; tests'", "powershell"))?.block, true);
     const content = report(turnEnd());
     assert.match(content, /Rider changed: B\.cs\. Re-read/);
     assert.match(content, /restage the affected files/);
-    assert.doesNotMatch(content, /Formatter diff/);
+    assert.doesNotMatch(content, /Fix the reported issues|fixable warning\(s\)|WEAK WARNING|Unused local|Formatter diff/);
     assert.equal(await settle(), undefined);
     assert.equal(calls.length, count + 1);
 
