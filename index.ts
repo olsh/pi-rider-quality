@@ -4,7 +4,7 @@ import { realpath, stat } from "node:fs/promises";
 import { homedir } from "node:os";
 import { isAbsolute, join, relative, resolve, sep } from "node:path";
 import { fileURLToPath } from "node:url";
-import { CONFIG_DIR_NAME, getAgentDir, type ExtensionAPI, type ExtensionContext } from "@earendil-works/pi-coding-agent";
+import { CONFIG_DIR_NAME, getAgentDir, type ExtensionAPI, type ExtensionContext, type ToolCallEventResult } from "@earendil-works/pi-coding-agent";
 import { McpClient, StreamableHttpTransport, validateMcpServerConfig, type CallToolResult } from "@earendil-works/pi-mcp";
 
 const hook = "post_edit_quality_check";
@@ -73,6 +73,46 @@ function configuredEndpoints(pi: ExtensionAPI, ctx: ExtensionContext): Map<strin
 function availableServers(pi: ExtensionAPI): string[] {
   const tools = pi.getAllTools();
   return servers.filter(name => tools.some(tool => tool.name === `mcp__${name}__${hook}` && tool.exposure !== "hidden"));
+}
+
+const isEdit = (name: string) => name === "edit" || name === "write";
+
+function hasGitCommit(command: string, powershell: boolean): boolean {
+  // Recognize literal commands, not arbitrary shell programs. Skip quotes and comments,
+  // and stop at opaque constructs rather than matching a commit in a script or here-doc body.
+  const escape = powershell ? "`" : "\\";
+  command = command.replace(powershell ? /`\r?\n/g : /\\\r?\n/g, "");
+  const commit = new RegExp(String.raw`[ \t]*git(?:\.exe)?[ \t]+commit(?=$|[ \t<>;&|\r\n])`, powershell ? "iy" : "y");
+  const matches = (start: number) => { commit.lastIndex = start; return commit.test(command); };
+  if (matches(0)) return true;
+  let quote = "";
+  for (let i = 0; i < command.length; i++) {
+    const char = command[i];
+    const next = command[i + 1];
+    if (quote === "'") {
+      if (char === quote) quote = "";
+      continue;
+    }
+    if (char === escape) { i++; continue; }
+    if ((char === "$" && next === "(") || (!powershell && (char === "`" || (!quote && char === "$" && next === "'")))) return false;
+    if (quote) {
+      if (char === quote) quote = "";
+      continue;
+    }
+    if ((char === "<" && (next === "<" || (powershell && next === "#"))) ||
+        (powershell && char === "@" && (next === "'" || next === '"')) || char === "(" || char === "{") return false;
+    if (char === '"' || char === "'") {
+      quote = char;
+    } else if (char === "#" && (i === 0 || /[ \t;&|\r\n]/.test(command[i - 1]))) {
+      const newline = command.indexOf("\n", i);
+      if (newline < 0) return false;
+      i = newline;
+      if (matches(i + 1)) return true;
+    } else if (/[;&|\r\n]/.test(char) && !(char === "&" && /[<>]/.test(command[i - 1] ?? ""))) {
+      if (matches(i + 1)) return true;
+    }
+  }
+  return false;
 }
 
 function resolveEditPath(input: string, cwd: string): string {
@@ -218,7 +258,7 @@ function feedback(result: CallToolResult, cwd: string, paths: readonly string[])
   }
   if (warningSummary && !diagnostics.size && !unlocated.size && !notes.size) lines.push(warningSummary);
   for (const note of notes) lines.push(note);
-  return { content: lines.join("\n"), actionable };
+  return { content: lines.join("\n"), actionable, changed: changed.size > 0 || possiblyChanged.size > 0 };
 }
 
 async function fingerprint(file: string, signal?: AbortSignal): Promise<string | undefined> {
@@ -229,9 +269,9 @@ async function fingerprint(file: string, signal?: AbortSignal): Promise<string |
   } catch { return undefined; }
 }
 
-async function check(url: URL, cwd: string, paths: string[], minSeverity: "warning" | "error", signal?: AbortSignal) {
+async function connectRider(url: URL, signal?: AbortSignal) {
+  if (signal?.aborted) return;
   const client = new McpClient({ name: "pi-rider-quality", version: "0.1.0", connectTimeoutMs: 3_000 });
-  const before = new Map<string, string>();
   try {
     await client.connect(new StreamableHttpTransport({
       url,
@@ -239,7 +279,18 @@ async function check(url: URL, cwd: string, paths: string[], minSeverity: "warni
       maxMessageBytes: Infinity,
       fetch: (input, init) => fetch(input, { ...init, redirect: "error" }),
     }));
-    if (client.serverInfo?.name !== "JetBrains Rider MCP Server" || signal?.aborted) return;
+    if (client.serverInfo?.name === "JetBrains Rider MCP Server" && !signal?.aborted) return client;
+  } catch {
+    // A stale registry or unreachable IDE must not block a commit.
+  }
+  await client.close().catch(() => {});
+}
+
+async function check(url: URL, cwd: string, paths: string[], minSeverity: "warning" | "error", signal?: AbortSignal) {
+  const client = await connectRider(url, signal);
+  if (!client) return;
+  const before = new Map<string, string>();
+  try {
     // Rider parses this only for paths. An Update File needs a hunk; a context-only hunk neither
     // supplies source nor limits inspections to added lines. Absolute paths also work in subdirs.
     const input = ["*** Begin Patch", ...paths.flatMap(path => [`*** Update File: ${slash(path)}`, "@@", " context"]), "*** End Patch"].join("\n");
@@ -263,6 +314,7 @@ async function check(url: URL, cwd: string, paths: string[], minSeverity: "warni
   if (changed.length) return {
     content: `Rider Quality Hook\nFiles changed while Rider was checking: ${changed.sort().join(", ")}. Re-read these files before editing them again.`,
     actionable: false,
+    changed: true,
   };
 }
 
@@ -271,36 +323,109 @@ export default function (pi: ExtensionAPI): void {
   if (mode === "off") return;
   const minSeverity = mode === "error" ? "error" : "warning";
   const modified = new Set<string>();
+  const unfinishedEdits = new Set<string>();
   let sessionEndpoints = new Map<string, string>();
+  let commitCheck: Promise<ToolCallEventResult | undefined> | undefined;
+  let commitFeedback: string | undefined;
+  const message = (content: string) => ({ type: "custom_message" as const, customType, content, display: false });
+
+  function activeEndpoint(ctx: ExtensionContext): URL | undefined {
+    if (!sessionEndpoints.size || ctx.signal?.aborted) return;
+    const available = availableServers(pi);
+    if (!available.length) return;
+    const current = configuredEndpoints(pi, ctx);
+    const name = available.find(server => current.has(server) && current.get(server) === sessionEndpoints.get(server));
+    if (name) return new URL(sessionEndpoints.get(name)!);
+  }
+
+  async function checkPending(url: URL, ctx: ExtensionContext) {
+    const paths = [...modified];
+    modified.clear();
+    const cwd = await realpath(ctx.cwd).catch(() => ctx.cwd);
+    const files = await workspaceFiles(cwd, paths);
+    if (files.length) return check(url, cwd, files, minSeverity, ctx.signal);
+  }
+
+  async function beforeCommit(url: URL, ctx: ExtensionContext): Promise<ToolCallEventResult | undefined> {
+    if (unfinishedEdits.size) {
+      // In parallel mode, commit preflight can run before sibling edit/write tools start.
+      // Confirm the IDE is reachable without checking or changing files mid-edit.
+      const client = await connectRider(url, ctx.signal);
+      if (!client) return;
+      await client.close().catch(() => {});
+      if (!ctx.signal?.aborted) return { block: true, reason: "Commit deferred until pending edit/write calls finish. Retry the commit separately." };
+      return;
+    }
+    const result = await checkPending(url, ctx);
+    if (!result) return;
+    commitFeedback = result.content + (result.changed ? "\nReview and restage the affected files before retrying the commit." : "");
+    return { block: true, reason: "Command not run: review the Rider Quality Hook feedback before retrying the commit." };
+  }
+
+  function clearTurn() {
+    unfinishedEdits.clear();
+    commitCheck = undefined;
+    commitFeedback = undefined;
+  }
 
   pi.on("session_start", (_event, ctx) => { sessionEndpoints = configuredEndpoints(pi, ctx); });
 
+  pi.on("message_end", event => {
+    if (!sessionEndpoints.size || event.message.role !== "assistant") return;
+    for (const item of event.message.content) {
+      if (item.type === "toolCall" && isEdit(item.name)) unfinishedEdits.add(item.id);
+    }
+  });
+
+  pi.on("tool_execution_start", event => {
+    if (sessionEndpoints.size && event.parentToolCallId && isEdit(event.toolName)) unfinishedEdits.add(event.toolCallId);
+  });
+
+  pi.on("tool_execution_end", event => {
+    if (isEdit(event.toolName)) unfinishedEdits.delete(event.toolCallId);
+  });
+
   pi.on("tool_result", (event, ctx) => {
-    if (!sessionEndpoints.size || event.isError || (event.toolName !== "edit" && event.toolName !== "write") || typeof event.input.path !== "string") return;
+    if (!sessionEndpoints.size || event.isError || !isEdit(event.toolName) || typeof event.input.path !== "string") return;
     try { modified.add(resolveEditPath(event.input.path, ctx.cwd)); } catch { /* invalid path */ }
   });
 
+  pi.on("tool_call", (event, ctx) => {
+    if (!commitCheck && !modified.size && !unfinishedEdits.size) return;
+    if (event.toolName !== "bash" && event.toolName !== "powershell") return;
+    if (typeof event.input.command !== "string" || !hasGitCommit(event.input.command, event.toolName === "powershell")) return;
+    if (!commitCheck) {
+      const url = activeEndpoint(ctx);
+      if (!url) return;
+      // Share a deferral across sibling commits (including nested calls), but don't reuse a
+      // clean result after a later, sequential edit and commit in the same assistant turn.
+      commitCheck = beforeCommit(url, ctx).then(result => {
+        if (!result) commitCheck = undefined;
+        return result;
+      });
+    }
+    return commitCheck;
+  });
+
+  pi.on("turn_end", event => {
+    const content = commitFeedback;
+    clearTurn();
+    // Persist once even if a calling tool doesn't relay the nested shell error to the model.
+    if (content) return { entries: [...event.entries, message(content)] };
+  });
+
   pi.on("agent_before_settle", async (event, ctx) => {
-    if (!modified.size) return;
-    const paths = [...modified];
-    modified.clear();
-    if (event.outcome !== "completed" || ctx.signal?.aborted) return;
-    const available = availableServers(pi);
-    if (!available.length) return;
-    const cwd = await realpath(ctx.cwd).catch(() => ctx.cwd);
-    const files = await workspaceFiles(cwd, paths);
-    if (!files.length || ctx.signal?.aborted) return;
-    const current = configuredEndpoints(pi, ctx);
-    const name = availableServers(pi).find(server => current.has(server) && current.get(server) === sessionEndpoints.get(server));
-    if (!name) return;
-    const result = await check(new URL(sessionEndpoints.get(name)!), cwd, files, minSeverity, ctx.signal);
+    if (!modified.size || event.outcome !== "completed") return;
+    const url = activeEndpoint(ctx);
+    if (!url) return;
+    const result = await checkPending(url, ctx);
     if (!result) return;
     return {
-      entries: [...event.entries, { type: "custom_message", customType, content: result.content, display: false }],
+      entries: [...event.entries, message(result.content)],
       ...(result.actionable ? { continue: true } : {}),
     };
   });
 
-  pi.on("agent_settled", () => { modified.clear(); });
-  pi.on("session_shutdown", () => { modified.clear(); sessionEndpoints.clear(); });
+  pi.on("agent_settled", () => { modified.clear(); clearTurn(); });
+  pi.on("session_shutdown", () => { modified.clear(); clearTurn(); sessionEndpoints.clear(); });
 }

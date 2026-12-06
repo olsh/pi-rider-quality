@@ -1,6 +1,6 @@
 # pi-rider-quality
 
-Runs JetBrains Rider’s native Quality Hook once per batch of successful Pi `edit` and `write` calls. Rider can reformat the files before inspecting them. Pi receives a compact, per-file diagnostic list and a re-read notice for files Rider changed, not the formatter diff or raw JSON.
+Runs JetBrains Rider’s native Quality Hook on batches of successful Pi `edit` and `write` calls, before a recognized `git commit` or, for remaining edits, before the agent settles. Rider can reformat the files before inspecting them. Pi receives a compact, per-file diagnostic list and a re-read notice for files Rider changed, not the formatter diff or raw JSON.
 
 ## Setup
 
@@ -23,7 +23,9 @@ Runs JetBrains Rider’s native Quality Hook once per batch of successful Pi `ed
 
 By default Rider reports warnings and errors. Set `PI_RIDER_QUALITY=error` to request errors only, or `PI_RIDER_QUALITY=off` to disable the extension without disabling Rider’s other MCP tools. Start a new Pi process after changing this value.
 
-A clean result is silent. A formatting-only result records a re-read notice for the next model request without triggering one. If a dispatched hook loses its response, temporary content fingerprints let Pi warn about files that changed during the check. Diagnostics let Pi continue the current task and repair the files; only subsequent modifications are rechecked. Files outside Pi’s working directory, arbitrary shell writes, and canceled runs are outside the check. The extension stays inactive when Rider MCP is unavailable.
+Before a literal `git commit` in a Pi `bash` or `powershell` call (including `git add … && git commit …`), the extension checks the pending files. Diagnostics or Rider changes defer that command so the agent can review the findings, re-read and restage affected files, and retry. The report is delivered once; retries without more edits aren’t checked again. If the commit shares a parallel tool batch with pending `edit` or `write` calls, run it separately after the edits finish. This is a Pi tool guard, not a Git hook: it does not inspect arbitrary scripts, SSH commands, or Git aliases.
+
+A clean result is silent. At settle time, diagnostics let Pi continue and repair the files; a formatting-only result records a re-read notice without triggering a model request. If a dispatched hook loses its response, temporary content fingerprints let Pi warn about files that changed during the check. Files outside Pi’s working directory, arbitrary shell writes, and canceled runs are outside the check. The extension stays inactive when Rider MCP is unavailable.
 
 ## Verified hook contract
 

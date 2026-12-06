@@ -16,7 +16,7 @@ Investigate native Pi file creation or modification events first. If none are su
 
 ## Deferred batch checks
 
-Intermediate states are expected during multi-file edits and refactoring. Accumulate modified files during agent execution and run the hook as a batch before the agent settles, not after each edit. Verify the appropriate lifecycle event against the current Pi API; prefer `agent_before_settle` if supported and suitable. Allow the agent to continue when diagnostics are actionable and recheck files modified in repair passes. If the original hook cannot batch natively, aggregate individual invocations internally and return one combined result. Leave dependency and solution-wide validation to build tooling.
+Intermediate states are expected during multi-file edits and refactoring. Accumulate modified files during agent execution and run the hook as a batch before a recognized `git commit`, with `agent_before_settle` as a fallback, not after each edit. Use Pi tool preflight, not Git hooks or Git-based change tracking. A pre-commit report defers the attempt so Pi can review diagnostics and re-read and restage files Rider changed. Allow repair passes and recheck subsequent modifications. If the original hook cannot batch natively, aggregate individual invocations internally and return one combined result. Leave dependency and solution-wide validation to build tooling.
 
 ## Investigate the original Rider Quality Hook first
 

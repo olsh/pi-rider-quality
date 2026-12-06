@@ -5,7 +5,7 @@ import { once } from "node:events";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { test } from "node:test";
-import type { AgentBeforeSettleEventResult, ExtensionAPI, ExtensionContext } from "@earendil-works/pi-coding-agent";
+import type { AgentBeforeSettleEventResult, ExtensionAPI, ExtensionContext, ToolCallEventResult, TurnEndEventResult } from "@earendil-works/pi-coding-agent";
 import extension from "./index.ts";
 
 const hookOutput = (additionalContext: string) => ({ hookSpecificOutput: { hookEventName: "PostToolUse", additionalContext } });
@@ -33,6 +33,7 @@ test("Rider Quality Hook lifecycle and full MCP feedback", async t => {
   const calls: { name: string; arguments: Record<string, unknown> }[] = [];
   let payload: object = {};
   let isError = false;
+  let unavailable = false;
   let dropResponse: "changed" | "unchanged" | undefined;
   const requests: string[] = [];
   const server = createServer(async (req, res) => {
@@ -43,6 +44,7 @@ test("Rider Quality Hook lifecycle and full MCP feedback", async t => {
     if (request.method === "notifications/initialized") { res.writeHead(202).end(); return; }
     let result: object;
     if (request.method === "initialize") {
+      if (unavailable) { res.writeHead(503).end(); return; }
       result = { protocolVersion: "2025-11-25", serverInfo: { name: "JetBrains Rider MCP Server", version: "2026.3.0.2" }, capabilities: { tools: {} } };
     } else if (request.method === "tools/call") {
       calls.push(request.params);
@@ -88,6 +90,14 @@ test("Rider Quality Hook lifecycle and full MCP feedback", async t => {
   const write = (path: string, isError = false, toolName = "write") => handlers.get("tool_result")?.({ toolName, input: { path }, isError }, ctx);
   const priorEntry = { type: "custom", customType: "another-extension" };
   const settle = (outcome = "completed") => handlers.get("agent_before_settle")?.({ entries: [priorEntry], outcome }, ctx) as Promise<AgentBeforeSettleEventResult | undefined>;
+  const turnEnd = () => handlers.get("turn_end")?.({ entries: [priorEntry] }, ctx) as TurnEndEventResult | undefined;
+  const report = (turn: TurnEndEventResult | undefined) => {
+    const entry = turn?.entries?.[1];
+    assert.equal(entry?.type, "custom_message");
+    return String(entry.content);
+  };
+  const shell = async (command: string, toolName = "bash", parentToolCallId?: string) =>
+    await handlers.get("tool_call")?.({ toolName, input: { command }, parentToolCallId }, ctx) as ToolCallEventResult | undefined;
 
   await t.test("silent if the tool is missing, hidden, or the project disables the server", async () => {
     for (exposure of [undefined, "hidden"]) {
@@ -263,6 +273,133 @@ test("Rider Quality Hook lifecycle and full MCP feedback", async t => {
     assert.equal(unlocated?.type, "custom_message");
     assert.match(String(unlocated.content), /A\.cs:\n- 1:9 \[WARNING\] A warning\nNo location:\n- \[WARNING\] No location provided\n  Additional details/);
     assert.equal(String(unlocated.content).match(/No location provided/g)?.length, 1);
+  });
+
+  await t.test("blocks the Skull-style compound command before staging or committing and reports once per batch", async () => {
+    const count = calls.length;
+    const command = `git diff --check && git add -- A.cs B.cs && git commit -m "Show crest blockers; include 'details'"`;
+    payload = hookOutput("Rider post-edit check: 1 fixable warning(s) found.\n- A.cs:6:3 [WARNING] RID42 Prefer a simpler expression");
+    write("A.cs", false, "edit");
+    write("B.cs");
+    write(join(cwd, "A.cs"));
+    assert.equal(calls.length, count);
+    const [first, nested] = await Promise.all([shell(command), shell("git commit -m retry", "bash", "script")]);
+    assert.equal(first?.block, true);
+    assert.equal(nested?.block, true);
+    assert.match(first?.reason ?? "", /Command not run/);
+    assert.equal(calls.length, count + 1);
+    assert.equal(String(calls.at(-1)?.arguments.input).match(/\*\*\* Update File:/g)?.length, 2);
+    const turn = turnEnd();
+    assert.equal(turn?.continue, undefined);
+    assert.deepEqual(turn?.entries?.[0], priorEntry);
+    assert.match(report(turn), /A\.cs:\n- 6:3 \[WARNING\] RID42 Prefer a simpler expression/);
+    assert.equal(turnEnd(), undefined);
+    assert.equal(await shell(command), undefined); // Warning is advisory after delivery.
+    assert.equal(await settle(), undefined);
+    assert.equal(calls.length, count + 1);
+
+    payload = { decision: "block", reason: "Rider code analysis found 1 error(s) that must be fixed:\n- B.cs:9:1 [ERROR] Invalid declaration" };
+    write("B.cs", false, "edit");
+    assert.equal((await shell("git commit --amend --no-edit"))?.block, true);
+    assert.match(report(turnEnd()), /B\.cs:\n- 9:1 \[ERROR\] Invalid declaration/);
+    assert.equal(calls.length, count + 2);
+    assert.doesNotMatch(String(calls.at(-1)?.arguments.input), /A\.cs/);
+  });
+
+  await t.test("defers for formatting alone so the commit can include Rider's changes", async () => {
+    const count = calls.length;
+    payload = hookOutput("Rider post-edit check passed: no problems found at 'warning' severity or above. The solution code style changed the edited file(s); re-read them before making further edits.\nFormatter diff:\n--- a/bot/B.cs\n+++ b/B.cs\n@@ -1 +1 @@\n-before\n+after");
+    write("B.cs");
+    assert.equal((await shell("git add B.cs; git.exe commit -m 'format; tests'", "powershell"))?.block, true);
+    const content = report(turnEnd());
+    assert.match(content, /Rider changed: B\.cs\. Re-read/);
+    assert.match(content, /restage the affected files/);
+    assert.doesNotMatch(content, /Formatter diff/);
+    assert.equal(await settle(), undefined);
+    assert.equal(calls.length, count + 1);
+
+    dropResponse = "changed";
+    await writeFile(join(cwd, "B.cs"), "fixture for failed check");
+    write("B.cs");
+    assert.equal((await shell("git commit -m check"))?.block, true);
+    assert.match(report(turnEnd()), /changed while Rider was checking: B\.cs\..*\nReview and restage/);
+    dropResponse = undefined;
+  });
+
+  await t.test("ignores commit lookalikes; a clean check in a nested shell allows the command silently", async () => {
+    const count = calls.length;
+    write("A.cs");
+    for (const [command, toolName] of [
+      ["git diff --staged"],
+      ["echo 'already checked; git commit -m fake'"],
+      ["echo \"already checked; git commit -m fake\""],
+      ["# git commit -m fake\necho done"],
+      ["ssh example 'git commit -m remote'"],
+      ["bash -c 'git commit -m wrapped'"],
+      ["echo $(printf '%s\\n' 'git commit')"],
+      ["git commit$(printf -- '-tree')"],
+      ["gh pr create --body-file - <<'EOF'\ngit commit\nEOF"],
+      ["@'\ngit commit\n'@", "powershell"],
+      ["<#\ngit commit\n#>", "powershell"],
+    ] as const) assert.equal(await shell(command, toolName), undefined, command);
+    assert.equal(calls.length, count);
+    payload = {};
+    assert.equal(await shell("git add A.cs && \\\n  git commit -m clean", "bash", "script"), undefined);
+    assert.equal(calls.length, count + 1);
+    assert.equal(turnEnd(), undefined);
+    assert.equal(await settle(), undefined);
+    assert.equal(calls.length, count + 1);
+  });
+
+  await t.test("defers a commit preflight before sibling edits start, then checks the finished batch", async () => {
+    const count = calls.length;
+    const assistant = (...tools: string[]) => handlers.get("message_end")?.({ message: { role: "assistant", content: tools.map(name => ({ type: "toolCall", id: name, name })) } }, ctx);
+    const endEdit = () => handlers.get("tool_execution_end")?.({ toolName: "edit", toolCallId: "edit" }, ctx);
+    assistant("bash", "edit");
+    const blocked = await shell("git commit -m early");
+    assert.equal(blocked?.block, true);
+    assert.match(blocked?.reason ?? "", /pending edit\/write/);
+    assert.equal(calls.length, count); // Neither checked nor formatted while edits were pending.
+    write("B.cs", false, "edit");
+    endEdit();
+    assert.equal((await shell("git commit -m same-turn"))?.block, true);
+    assert.equal(turnEnd(), undefined);
+    assert.equal(await shell("git commit -m ready"), undefined);
+    assert.equal(calls.length, count + 1);
+
+    assistant("edit", "bash");
+    write("A.cs", false, "edit");
+    endEdit(); // In sequential mode the earlier sibling has already finished.
+    assert.equal(await shell("git commit -m sequential"), undefined);
+    assert.equal(calls.length, count + 2);
+    assert.equal(turnEnd(), undefined);
+    assert.equal(await settle(), undefined);
+  });
+
+  await t.test("does not defer commands when Rider is hidden, unreachable, or returns no usable result", async () => {
+    const count = calls.length;
+    const requestCount = requests.length;
+    write("A.cs");
+    exposure = "hidden";
+    assert.equal(await shell("git commit -m hidden"), undefined);
+    assert.equal(requests.length, requestCount);
+    exposure = "deferred";
+    unavailable = true;
+    handlers.get("tool_execution_start")?.({ toolName: "edit", toolCallId: "script/0", parentToolCallId: "script" }, ctx);
+    assert.equal(await shell("git commit -m unreachable", "bash", "script"), undefined);
+    assert.equal(turnEnd(), undefined);
+    assert.equal(await shell("git commit -m unreachable"), undefined);
+    assert.equal(calls.length, count);
+    unavailable = false;
+    payload = hookOutput("IDE quality-check unavailable: no open project");
+    write("A.cs");
+    assert.equal(await shell("git commit -m unavailable"), undefined);
+    assert.equal(turnEnd(), undefined);
+    assert.equal(await settle(), undefined);
+    assert.equal(calls.length, count + 1);
+  });
+
+  await t.test("off registers no hooks", () => {
     handlers.clear();
     process.env.PI_RIDER_QUALITY = "off";
     extension(pi);
