@@ -220,10 +220,11 @@ function feedback(result: CallToolResult, cwd: string, paths: readonly string[])
           else needsBatchReread = true;
         }
       }
-      if (!hasDiffPaths && body.includes(formatterNotice)) {
+      if (!hasDiffPaths) {
+        const reportedFormatting = body.includes(formatterNotice);
         // Rider confirmed a change. With only one checked file, no diff is needed to name it.
-        if (paths.length === 1) changed.add(displayPath(cwd, paths[0]));
-        else needsBatchReread = true;
+        if (reportedFormatting && paths.length === 1) changed.add(displayPath(cwd, paths[0]));
+        else if (reportedFormatting || separator) needsBatchReread = true;
       }
 
       // Strip only known summaries and boilerplate; keep diagnostic text and unfamiliar notes.

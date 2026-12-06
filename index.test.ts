@@ -578,6 +578,20 @@ test("Rider Quality Hook lifecycle and full MCP feedback", async t => {
     ].join("\n"));
   });
 
+  await t.test("defers commits when Rider reports a formatter diff with unrecognized paths", async () => {
+    payload = hookOutput([
+      "Rider post-edit check passed: no problems found at 'warning' severity or above.",
+      "Formatter diff:", '--- "a/B.cs"', '+++ "b/B.cs"', "@@ -1 +1 @@", "-before", "+after",
+    ].join("\n"));
+    write("A.cs");
+    write("B.cs");
+    assert.equal((await shell("git commit -m formatted"))?.block, true);
+    const content = report(turnEnd());
+    assert.match(content, /Re-read the checked files before editing them again: A\.cs, B\.cs/);
+    assert.match(content, /Review and restage the affected files/);
+    assert.doesNotMatch(content, /Rider changed:|Formatter diff:/);
+  });
+
   await t.test("off registers no hooks", () => {
     handlers.clear();
     process.env.PI_RIDER_QUALITY = "off";
