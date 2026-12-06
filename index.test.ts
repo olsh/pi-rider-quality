@@ -281,7 +281,7 @@ test("Rider Quality Hook lifecycle and full MCP feedback", async t => {
 
   await t.test("blocks the Skull-style compound command before staging or committing and reports once per batch", async () => {
     const count = calls.length;
-    const command = `git diff --check && git add -- src/{A,B}.cs && git commit -m "Show crest blockers; include 'details'"`;
+    const command = `git diff --check && git add -- src/{A,B}.cs "\${files[@]}" && git commit -m "Show crest blockers; include 'details'"`;
     payload = hookOutput("Rider post-edit check: 1 fixable warning(s) found.\n- A.cs:6:3 [WARNING] RID42 Prefer a simpler expression");
     write("A.cs", false, "edit");
     write("B.cs");
@@ -380,7 +380,7 @@ test("Rider Quality Hook lifecycle and full MCP feedback", async t => {
     assert.equal(await settle(), undefined);
   });
 
-  await t.test("a nested edit waits if a commit begins preflight first", async () => {
+  await t.test("defers a late nested edit without waiting for a preflighted commit to execute", async () => {
     payload = {};
     for (const priorEdit of [false, true]) {
       const count = calls.length;
@@ -388,15 +388,14 @@ test("Rider Quality Hook lifecycle and full MCP feedback", async t => {
       const committing = shell("git commit -m first", "bash", "script", "script/1");
       const edit = { toolName: "edit", toolCallId: "script/2", parentToolCallId: "script", input: { path: "B.cs" } };
       handlers.get("tool_execution_start")?.(edit, ctx);
-      let editReady = false;
-      const editing = Promise.resolve(handlers.get("tool_call")?.(edit, ctx)).then(() => { editReady = true; });
+      const editing = await handlers.get("tool_call")?.(edit, ctx) as ToolCallEventResult | undefined;
+      assert.equal(editing?.block, true); // The shell could still be waiting for this parent tool.
       assert.equal(await committing, undefined);
-      assert.equal(editReady, false);
       assert.equal(calls.length, count + Number(priorEdit));
-      handlers.get("tool_execution_end")?.({ toolName: "bash", toolCallId: "script/1", parentToolCallId: "script" }, ctx);
-      await editing;
-      write("B.cs", false, "edit");
       handlers.get("tool_execution_end")?.(edit, ctx);
+      handlers.get("tool_execution_end")?.({ toolName: "bash", toolCallId: "script/1", parentToolCallId: "script" }, ctx);
+      assert.match(report(turnEnd()), /edit\/write was not run/);
+      write("B.cs", false, "edit");
       assert.equal(await shell("git commit -m second", "bash", "script"), undefined);
       assert.equal(calls.length, count + Number(priorEdit) + 1);
       assert.match(String(calls.at(-1)?.arguments.input), /B\.cs/);
@@ -437,7 +436,12 @@ test("Rider Quality Hook lifecycle and full MCP feedback", async t => {
     startNestedEdit();
     assert.equal(await shell("git commit -m unreachable", "bash", "script"), undefined);
     assert.equal(turnEnd(), undefined);
-    assert.equal(await shell("git commit -m unreachable"), undefined);
+    const committing = shell("git commit -m unreachable");
+    startNestedEdit();
+    const edit = { toolName: "edit", toolCallId: "script/0", parentToolCallId: "script", input: { path: "B.cs" } };
+    assert.equal(await handlers.get("tool_call")?.(edit, ctx), undefined);
+    assert.equal(await committing, undefined);
+    assert.equal(await handlers.get("tool_call")?.(edit, ctx), undefined);
     assert.equal(turnEnd(), undefined);
     assert.equal(calls.length, count);
     unavailable = false;
@@ -451,6 +455,30 @@ test("Rider Quality Hook lifecycle and full MCP feedback", async t => {
     assert.equal(turnEnd(), undefined);
     assert.equal(await settle(), undefined);
     assert.equal(calls.length, count + 2);
+  });
+
+  await t.test("retains completed edits when the live server omits its hook despite Pi's registry", async () => {
+    const count = calls.length;
+    payload = {};
+    offersHook = false;
+    write("A.cs");
+    assert.equal(await shell("git commit -m missing-hook"), undefined);
+    assert.equal(turnEnd(), undefined);
+    assert.equal(calls.length, count);
+    offersHook = true;
+    assert.equal(await settle(), undefined);
+    assert.equal(calls.length, count + 1);
+    assert.match(String(calls.at(-1)?.arguments.input), /A\.cs/);
+
+    isError = true; // The tool can also disappear between tools/list and tools/call.
+    write("B.cs");
+    assert.equal(await shell("git commit -m refused-hook-call"), undefined);
+    assert.equal(turnEnd(), undefined);
+    assert.equal(calls.length, count + 2);
+    isError = false;
+    assert.equal(await settle(), undefined);
+    assert.equal(calls.length, count + 3);
+    assert.match(String(calls.at(-1)?.arguments.input), /B\.cs/);
   });
 
   await t.test("off registers no hooks", () => {

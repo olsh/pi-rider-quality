@@ -83,6 +83,7 @@ function hasGitCommit(command: string, powershell: boolean): boolean {
   const escape = powershell ? "`" : "\\";
   command = command.replace(powershell ? /`\r?\n/g : /\\\r?\n/g, "");
   const commit = new RegExp(String.raw`[ \t]*git(?:\.exe)?[ \t]+commit(?=$|[ \t<>;&|\r\n])`, powershell ? "iy" : "y");
+  const parameter = /\$\{(?:[a-zA-Z_]\w*|\d+|[-?@$!#*])(?:\[[\w@*+-]+\])?\}/y;
   const matches = (start: number) => { commit.lastIndex = start; return commit.test(command); };
   if (matches(0)) return true;
   let quote = "";
@@ -94,8 +95,14 @@ function hasGitCommit(command: string, powershell: boolean): boolean {
       continue;
     }
     if (char === escape) { i++; continue; }
-    if ((char === "$" && (next === "(" || (!powershell && (next === "{" || (!quote && next === "'"))))) ||
-        (!powershell && char === "`")) return false;
+    if (!powershell && char === "$" && next === "{") {
+      // Skip ordinary parameter expansions, not executable substitutions or script bodies.
+      parameter.lastIndex = i;
+      if (!parameter.test(command)) return false;
+      i = parameter.lastIndex - 1;
+      continue;
+    }
+    if ((char === "$" && next === "(") || (!powershell && (char === "`" || (!quote && char === "$" && next === "'")))) return false;
     if (quote) {
       if (char === quote) quote = "";
       continue;
@@ -282,14 +289,17 @@ async function connectRider(url: URL, signal?: AbortSignal) {
       maxMessageBytes: Infinity,
       fetch: (input, init) => fetch(input, { ...init, redirect: "error" }),
     }));
-    if (client.serverInfo?.name === "JetBrains Rider MCP Server" && !signal?.aborted) return client;
+    if (client.serverInfo?.name === "JetBrains Rider MCP Server" && !signal?.aborted) {
+      const tools = await client.listTools({ signal, timeoutMs: 3_000 });
+      if (tools.some(tool => tool.name === hook) && !signal?.aborted) return client;
+    }
   } catch {
     // A stale registry or unreachable IDE must not block a commit.
   }
   await client.close().catch(() => {});
 }
 
-async function check(client: McpClient, cwd: string, paths: string[], minSeverity: "warning" | "error", onDispatch: () => void, signal?: AbortSignal) {
+async function check(client: McpClient, cwd: string, paths: string[], minSeverity: "warning" | "error", consume: () => void, signal?: AbortSignal) {
   const before = new Map<string, string>();
   try {
     // Rider parses this only for paths. An Update File needs a hunk; a context-only hunk neither
@@ -303,9 +313,11 @@ async function check(client: McpClient, cwd: string, paths: string[], minSeverit
       if (hash !== undefined) before.set(path, hash);
     }
     if (signal?.aborted) return;
-    onDispatch();
     const result = await client.callTool(hook, { input, rootFolder: cwd, min_severity: minSeverity, timeout: 30_000 }, { signal, timeoutMs: 32_000 });
-    if (!result.isError) return feedback(result, cwd, paths);
+    if (!result.isError) {
+      consume();
+      return { feedback: feedback(result, cwd, paths) };
+    }
   } catch {
     // An unavailable IDE or transport must not interrupt Pi or inject error chatter.
   } finally {
@@ -313,11 +325,14 @@ async function check(client: McpClient, cwd: string, paths: string[], minSeverit
   }
   const changed: string[] = [];
   for (const [path, hash] of before) if (await fingerprint(path) !== hash) changed.push(displayPath(cwd, path));
-  if (changed.length) return {
-    content: `Rider Quality Hook\nFiles changed while Rider was checking: ${changed.sort().join(", ")}. Re-read these files before editing them again.`,
-    actionable: false,
-    changed: true,
-  };
+  if (changed.length) {
+    consume();
+    return { feedback: {
+      content: `Rider Quality Hook\nFiles changed while Rider was checking: ${changed.sort().join(", ")}. Re-read these files before editing them again.`,
+      actionable: false,
+      changed: true,
+    } };
+  }
 }
 
 export default function (pi: ExtensionAPI): void {
@@ -326,10 +341,13 @@ export default function (pi: ExtensionAPI): void {
   const minSeverity = mode === "error" ? "error" : "warning";
   const modified = new Set<string>();
   const unfinishedEdits = new Set<string>();
-  const commits = new Map<string, { done: Promise<void>; release: () => void }>();
+  // A reservation without a check is probed only if a nested edit actually collides with it.
+  const commits = new Map<string, Promise<boolean> | undefined>();
   let sessionEndpoints = new Map<string, string>();
-  let commitCheck: Promise<ToolCallEventResult | undefined> | undefined;
+  let commitCheck: Promise<{ block?: ToolCallEventResult; ready?: boolean }> | undefined;
   let commitFeedback: string | undefined;
+  let nestedEditDeferred = false;
+  const nestedEditNotice = "A nested edit/write was not run because a Git commit was in flight. Retry the edit separately.";
   const message = (content: string) => ({ type: "custom_message" as const, customType, content, display: false });
 
   function activeEndpoint(ctx: ExtensionContext): URL | undefined {
@@ -350,34 +368,42 @@ export default function (pi: ExtensionAPI): void {
     if (!files.length) { consume(); return; }
     if (activeEndpoint(ctx)?.href !== url.href) return;
     const client = await connectRider(url, ctx.signal);
-    if (client) return check(client, cwd, files, minSeverity, consume, ctx.signal);
-  }
-
-  async function beforeCommit(url: URL, ctx: ExtensionContext): Promise<ToolCallEventResult | undefined> {
-    if (unfinishedEdits.size) {
-      // Pi's tool registry may outlive a connection. Check the live tool list rather than
-      // running the formatter while edits in this batch haven't finished.
-      const client = await connectRider(url, ctx.signal);
-      if (!client) return;
-      const tools = await client.listTools({ signal: ctx.signal, timeoutMs: 3_000 }).catch(() => []);
+    if (!client) return;
+    if (activeEndpoint(ctx)?.href !== url.href) {
       await client.close().catch(() => {});
-      if (tools.some(tool => tool.name === hook) && activeEndpoint(ctx)?.href === url.href) {
-        return { block: true, reason: "Commit deferred until pending edit/write calls finish. Retry the commit separately." };
-      }
       return;
     }
-    const result = await checkPending(url, ctx);
-    if (!result) return;
+    return check(client, cwd, files, minSeverity, consume, ctx.signal);
+  }
+
+  async function hookAvailable(url: URL, ctx: ExtensionContext) {
+    const client = await connectRider(url, ctx.signal);
+    if (!client) return false;
+    await client.close().catch(() => {});
+    return activeEndpoint(ctx)?.href === url.href;
+  }
+
+  async function beforeCommit(url: URL, ctx: ExtensionContext): Promise<{ block?: ToolCallEventResult; ready?: boolean }> {
+    if (unfinishedEdits.size) {
+      // Do not run the formatter while edits in this batch haven't finished.
+      if (await hookAvailable(url, ctx)) {
+        return { block: { block: true, reason: "Commit deferred until pending edit/write calls finish. Retry the commit separately." } };
+      }
+      return {};
+    }
+    const checked = await checkPending(url, ctx);
+    const result = checked?.feedback;
+    if (!result) return { ready: !!checked };
     commitFeedback = result.content + (result.changed ? "\nReview and restage the affected files before retrying the commit." : "");
-    return { block: true, reason: "Command not run: review the Rider Quality Hook feedback before retrying the commit." };
+    return { block: { block: true, reason: "Command not run: review the Rider Quality Hook feedback before retrying the commit." } };
   }
 
   function clearTurn() {
     unfinishedEdits.clear();
-    for (const { release } of commits.values()) release();
     commits.clear();
     commitCheck = undefined;
     commitFeedback = undefined;
+    nestedEditDeferred = false;
   }
 
   pi.on("session_start", (_event, ctx) => { sessionEndpoints = configuredEndpoints(pi, ctx); });
@@ -395,7 +421,6 @@ export default function (pi: ExtensionAPI): void {
 
   pi.on("tool_execution_end", event => {
     if (isEdit(event.toolName)) unfinishedEdits.delete(event.toolCallId);
-    commits.get(event.toolCallId)?.release();
     commits.delete(event.toolCallId);
   });
 
@@ -404,34 +429,43 @@ export default function (pi: ExtensionAPI): void {
     try { modified.add(resolveEditPath(event.input.path, ctx.cwd)); } catch { /* invalid path */ }
   });
 
-  pi.on("tool_call", (event, ctx) => {
-    if (event.parentToolCallId && isEdit(event.toolName) && commits.size && activeEndpoint(ctx)) {
-      // Nested calls arrive individually, so a commit can preflight before the edit is
-      // announced. Let later nested edits start only after already-preflighted commits finish.
-      // Never wait in a top-level edit preflight: Pi preflights the whole batch before execution.
+  pi.on("tool_call", async (event, ctx) => {
+    if (event.parentToolCallId && isEdit(event.toolName) && commits.size) {
+      const url = activeEndpoint(ctx);
+      if (!url) return;
+      // Later nested edits can't race a preflighted commit. Decide at preflight; waiting for
+      // shell completion would deadlock when the shell can't start until the parent tool ends.
+      let probe: Promise<boolean> | undefined;
       const earlier = [...commits].filter(([id]) => !event.toolCallId.startsWith(`${id}/`));
-      return Promise.all(earlier.map(([, commit]) => commit.done)).then(() => undefined);
+      const live = await Promise.all(earlier.map(([, checked]) => checked ?? (probe ??= hookAvailable(url, ctx))));
+      if (earlier.some(([id], i) => live[i] && commits.has(id)) && activeEndpoint(ctx)?.href === url.href) {
+        nestedEditDeferred = true;
+        return { block: true, reason: nestedEditNotice };
+      }
+      return;
     }
     if (!sessionEndpoints.size || (event.toolName !== "bash" && event.toolName !== "powershell")) return;
     if (typeof event.input.command !== "string" || !hasGitCommit(event.input.command, event.toolName === "powershell")) return;
     const url = activeEndpoint(ctx);
     if (!url) return;
-    let release!: () => void;
-    const done = new Promise<void>(resolve => { release = resolve; });
-    commits.set(event.toolCallId, { done, release });
     if (!commitCheck && (unfinishedEdits.size || modified.size)) {
       // Share a deferral across sibling commits (including nested calls), but don't reuse a
       // clean result after a later, sequential edit and commit in the same assistant turn.
       commitCheck = beforeCommit(url, ctx).then(result => {
-        if (!result) commitCheck = undefined;
+        if (!result.block) commitCheck = undefined;
         return result;
       });
     }
-    return commitCheck;
+    const pending = commitCheck;
+    commits.set(event.toolCallId, pending?.then(result => {
+      if (!result.ready) commits.delete(event.toolCallId);
+      return result.ready === true;
+    }));
+    if (pending) return (await pending).block;
   });
 
   pi.on("turn_end", event => {
-    const content = commitFeedback;
+    const content = [commitFeedback, nestedEditDeferred ? nestedEditNotice : undefined].filter(Boolean).join("\n");
     clearTurn();
     // Persist once even if a calling tool doesn't relay the nested shell error to the model.
     if (content) return { entries: [...event.entries, message(content)] };
@@ -441,7 +475,7 @@ export default function (pi: ExtensionAPI): void {
     if (!modified.size || event.outcome !== "completed") return;
     const url = activeEndpoint(ctx);
     if (!url) return;
-    const result = await checkPending(url, ctx);
+    const result = (await checkPending(url, ctx))?.feedback;
     if (!result) return;
     return {
       entries: [...event.entries, message(result.content)],
