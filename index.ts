@@ -81,12 +81,14 @@ function hasGitCommit(command: string, powershell: boolean): boolean {
   // Recognize literal commands, not arbitrary shell programs. Skip quotes and comments,
   // and stop at opaque constructs rather than matching a commit in a script or here-doc body.
   const escape = powershell ? "`" : "\\";
-  command = command.replace(powershell ? /`\r?\n/g : /\\\r?\n/g, "");
-  const commit = new RegExp(String.raw`[ \t]*git(?:\.exe)?[ \t]+commit(?=$|[ \t<>;&|\r\n])`, powershell ? "iy" : "y");
+  const continuation = powershell ? "`\\r?\\n" : String.raw`\\\r?\n`;
+  const space = String.raw`(?:[ \t]|${continuation})`;
+  const commit = new RegExp(String.raw`${space}*git(?:\.exe)?(?:${continuation})*[ \t]${space}*commit(?:${continuation})*(?=$|[ \t<>;&|\r\n])`, powershell ? "iy" : "y");
   const parameter = /\$\{(?:[a-zA-Z_]\w*|\d+|[-?@$!#*])(?:\[[\w@*+-]+\])?\}/y;
   const matches = (start: number) => { commit.lastIndex = start; return commit.test(command); };
   if (matches(0)) return true;
   let quote = "";
+  let wordBoundary = true;
   for (let i = 0; i < command.length; i++) {
     const char = command[i];
     const next = command[i + 1];
@@ -94,12 +96,20 @@ function hasGitCommit(command: string, powershell: boolean): boolean {
       if (char === quote) quote = "";
       continue;
     }
-    if (char === escape) { i++; continue; }
+    if (char === escape) {
+      if (next === "\r" && command[i + 2] === "\n") i += 2;
+      else {
+        if (next !== "\n") wordBoundary = false;
+        i++;
+      }
+      continue;
+    }
     if (!powershell && char === "$" && next === "{") {
       // Skip ordinary parameter expansions, not executable substitutions or script bodies.
       parameter.lastIndex = i;
       if (!parameter.test(command)) return false;
       i = parameter.lastIndex - 1;
+      wordBoundary = false;
       continue;
     }
     if ((char === "$" && next === "(") || (!powershell && (char === "`" || (!quote && char === "$" && next === "'")))) return false;
@@ -113,14 +123,16 @@ function hasGitCommit(command: string, powershell: boolean): boolean {
         (char === "{" && (powershell || /[\s;&|<>]/.test(next ?? " ")))) return false;
     if (char === '"' || char === "'") {
       quote = char;
-    } else if (char === "#" && (i === 0 || /[ \t;&|\r\n]/.test(command[i - 1]))) {
+    } else if (char === "#" && wordBoundary) {
       const newline = command.indexOf("\n", i);
       if (newline < 0) return false;
       i = newline;
       if (matches(i + 1)) return true;
+      continue;
     } else if (/[;&|\r\n]/.test(char) && !(char === "&" && /[<>]/.test(command[i - 1] ?? ""))) {
       if (matches(i + 1)) return true;
     }
+    wordBoundary = /[ \t;&|<>\r\n]/.test(char);
   }
   return false;
 }
@@ -174,6 +186,7 @@ function feedback(result: CallToolResult, cwd: string, paths: readonly string[])
   const pathLabels = new Map<string, string>();
   const notes = new Set<string>();
   let blocked = false;
+  let unavailable = false;
   let warningSummary: string | undefined;
 
   for (const block of result.content) {
@@ -182,7 +195,11 @@ function feedback(result: CallToolResult, cwd: string, paths: readonly string[])
     if (!payload) continue;
     const additionalContext = object(payload.hookSpecificOutput)?.additionalContext;
     for (const text of new Set([payload.reason, additionalContext])) {
-      if (typeof text !== "string" || !text.trim() || text.startsWith("IDE quality-check unavailable:")) continue;
+      if (typeof text !== "string" || !text.trim()) continue;
+      if (text.trimStart().startsWith("IDE quality-check unavailable:")) {
+        unavailable = true;
+        continue;
+      }
       blocked ||= payload.decision === "block";
       const separator = /^Formatter diff:[ \t]*\r?$/m.exec(text);
       const body = separator ? text.slice(0, separator.index) : text;
@@ -252,7 +269,7 @@ function feedback(result: CallToolResult, cwd: string, paths: readonly string[])
 
   const actionable = blocked || diagnostics.size > 0 || unlocated.size > 0 || warningSummary !== undefined;
   for (const path of changed) possiblyChanged.delete(path);
-  if (!actionable && !changed.size && !possiblyChanged.size) return;
+  if (!actionable && !changed.size && !possiblyChanged.size) return unavailable ? undefined : {};
   const lines = ["Rider Quality Hook"];
   if (changed.size) lines.push(`Rider changed: ${[...changed].sort().join(", ")}.`);
   if (possiblyChanged.size) lines.push(`Rider may have changed: ${[...possiblyChanged].sort().join(", ")}.`);
@@ -268,7 +285,7 @@ function feedback(result: CallToolResult, cwd: string, paths: readonly string[])
   }
   if (warningSummary && !diagnostics.size && !unlocated.size && !notes.size) lines.push(warningSummary);
   for (const note of notes) lines.push(note);
-  return { content: lines.join("\n"), actionable, changed: changed.size > 0 || possiblyChanged.size > 0 };
+  return { feedback: { content: lines.join("\n"), actionable, changed: changed.size > 0 || possiblyChanged.size > 0 } };
 }
 
 async function fingerprint(file: string, signal?: AbortSignal): Promise<string | undefined> {
@@ -314,9 +331,10 @@ async function check(client: McpClient, cwd: string, paths: string[], minSeverit
     }
     if (signal?.aborted) return;
     const result = await client.callTool(hook, { input, rootFolder: cwd, min_severity: minSeverity, timeout: 30_000 }, { signal, timeoutMs: 32_000 });
-    if (!result.isError) {
+    const checked = feedback(result, cwd, paths);
+    if (checked) {
       consume();
-      return { feedback: feedback(result, cwd, paths) };
+      return checked;
     }
   } catch {
     // An unavailable IDE or transport must not interrupt Pi or inject error chatter.
@@ -342,7 +360,7 @@ export default function (pi: ExtensionAPI): void {
   const modified = new Set<string>();
   const unfinishedEdits = new Set<string>();
   // A reservation without a check is probed only if a nested edit actually collides with it.
-  const commits = new Map<string, Promise<boolean> | undefined>();
+  const commits = new Map<string, Promise<boolean | undefined> | undefined>();
   let sessionEndpoints = new Map<string, string>();
   let commitCheck: Promise<{ block?: ToolCallEventResult; ready?: boolean }> | undefined;
   let commitFeedback: string | undefined;
@@ -360,12 +378,13 @@ export default function (pi: ExtensionAPI): void {
   }
 
   async function checkPending(url: URL, ctx: ExtensionContext) {
-    if (!modified.size) return;
+    // Null means nothing eligible to check, unlike undefined for an unavailable check.
+    if (!modified.size) return null;
     const paths = [...modified];
     const consume = () => { for (const path of paths) modified.delete(path); };
     const cwd = await realpath(ctx.cwd).catch(() => ctx.cwd);
     const files = await workspaceFiles(cwd, paths);
-    if (!files.length) { consume(); return; }
+    if (!files.length) { consume(); return null; }
     if (activeEndpoint(ctx)?.href !== url.href) return;
     const client = await connectRider(url, ctx.signal);
     if (!client) return;
@@ -389,9 +408,10 @@ export default function (pi: ExtensionAPI): void {
       if (await hookAvailable(url, ctx)) {
         return { block: { block: true, reason: "Commit deferred until pending edit/write calls finish. Retry the commit separately." } };
       }
-      return {};
+      return { ready: false };
     }
     const checked = await checkPending(url, ctx);
+    if (checked === null) return {};
     const result = checked?.feedback;
     if (!result) return { ready: !!checked };
     commitFeedback = result.content + (result.changed ? "\nReview and restage the affected files before retrying the commit." : "");
@@ -437,7 +457,7 @@ export default function (pi: ExtensionAPI): void {
       // shell completion would deadlock when the shell can't start until the parent tool ends.
       let probe: Promise<boolean> | undefined;
       const earlier = [...commits].filter(([id]) => !event.toolCallId.startsWith(`${id}/`));
-      const live = await Promise.all(earlier.map(([, checked]) => checked ?? (probe ??= hookAvailable(url, ctx))));
+      const live = await Promise.all(earlier.map(async ([, checked]) => (await checked) ?? (probe ??= hookAvailable(url, ctx))));
       if (earlier.some(([id], i) => live[i] && commits.has(id)) && activeEndpoint(ctx)?.href === url.href) {
         nestedEditDeferred = true;
         return { block: true, reason: nestedEditNotice };
@@ -458,8 +478,9 @@ export default function (pi: ExtensionAPI): void {
     }
     const pending = commitCheck;
     commits.set(event.toolCallId, pending?.then(result => {
-      if (!result.ready) commits.delete(event.toolCallId);
-      return result.ready === true;
+      const ready = result.block ? false : result.ready;
+      if (ready === false) commits.delete(event.toolCallId);
+      return ready;
     }));
     if (pending) return (await pending).block;
   });

@@ -342,6 +342,7 @@ test("Rider Quality Hook lifecycle and full MCP feedback", async t => {
       ["bash -c 'git commit -m wrapped'"],
       ["echo $(printf '%s\\n' 'git commit')"],
       ["git commit$(printf -- '-tree')"],
+      ["git commit\\\n-tree"],
       ["gh pr create --body-file - <<'EOF'\ngit commit\nEOF"],
       ["@'\ngit commit\n'@", "powershell"],
       ["<#\ngit commit\n#>", "powershell"],
@@ -353,6 +354,24 @@ test("Rider Quality Hook lifecycle and full MCP feedback", async t => {
     assert.equal(turnEnd(), undefined);
     assert.equal(await settle(), undefined);
     assert.equal(calls.length, count + 1);
+  });
+
+  await t.test("literal commits survive shell continuations without joining comments or escaped backslashes", async () => {
+    payload = {};
+    const count = calls.length;
+    const slash = "\\";
+    for (const [command, tool] of [
+      [`# comment ending in a backslash ${slash}\ngit commit -am update`, "bash"],
+      [`printf '%s' ${slash}${slash}\ngit commit -am update`, "bash"],
+      [`git ${slash}\r\ncommit -m update`, "bash"],
+      ["# PowerShell comment ending in a backtick `\r\ngit commit -am update", "powershell"],
+      ["git add A.cs; `\r\n  git commit -m update", "powershell"],
+    ]) {
+      write("A.cs");
+      assert.equal(await shell(command, tool), undefined, command);
+      assert.equal(turnEnd(), undefined);
+    }
+    assert.equal(calls.length, count + 5);
   });
 
   await t.test("defers a commit preflight before sibling edits start, then checks the finished batch", async () => {
@@ -382,22 +401,28 @@ test("Rider Quality Hook lifecycle and full MCP feedback", async t => {
 
   await t.test("defers a late nested edit without waiting for a preflighted commit to execute", async () => {
     payload = {};
-    for (const priorEdit of [false, true]) {
+    for (const priorEdit of [undefined, "A.cs", "../outside.cs"]) {
       const count = calls.length;
-      if (priorEdit) write("A.cs");
-      const committing = shell("git commit -m first", "bash", "script", "script/1");
+      const requestCount = requests.length;
+      if (priorEdit) write(priorEdit);
+      const committing = shell("git commit -am first", "bash", "script", "script/1");
+      if (priorEdit === "../outside.cs") {
+        assert.equal(await committing, undefined);
+        assert.equal(requests.length, requestCount); // The filtered batch needs no probe before a collision.
+      }
+      const expected = count + Number(priorEdit === "A.cs");
       const edit = { toolName: "edit", toolCallId: "script/2", parentToolCallId: "script", input: { path: "B.cs" } };
       handlers.get("tool_execution_start")?.(edit, ctx);
       const editing = await handlers.get("tool_call")?.(edit, ctx) as ToolCallEventResult | undefined;
       assert.equal(editing?.block, true); // The shell could still be waiting for this parent tool.
       assert.equal(await committing, undefined);
-      assert.equal(calls.length, count + Number(priorEdit));
+      assert.equal(calls.length, expected);
       handlers.get("tool_execution_end")?.(edit, ctx);
       handlers.get("tool_execution_end")?.({ toolName: "bash", toolCallId: "script/1", parentToolCallId: "script" }, ctx);
       assert.match(report(turnEnd()), /edit\/write was not run/);
       write("B.cs", false, "edit");
       assert.equal(await shell("git commit -m second", "bash", "script"), undefined);
-      assert.equal(calls.length, count + Number(priorEdit) + 1);
+      assert.equal(calls.length, expected + 1);
       assert.match(String(calls.at(-1)?.arguments.input), /B\.cs/);
       assert.doesNotMatch(String(calls.at(-1)?.arguments.input), /A\.cs/);
       assert.equal(turnEnd(), undefined);
@@ -451,10 +476,16 @@ test("Rider Quality Hook lifecycle and full MCP feedback", async t => {
     assert.match(String(calls.at(-1)?.arguments.input), /A\.cs/);
     payload = hookOutput("IDE quality-check unavailable: no open project");
     write("A.cs");
-    assert.equal(await shell("git commit -m unavailable"), undefined);
+    const noProject = shell("git commit -m unavailable");
+    startNestedEdit();
+    assert.equal(await handlers.get("tool_call")?.(edit, ctx), undefined);
+    assert.equal(await noProject, undefined);
     assert.equal(turnEnd(), undefined);
-    assert.equal(await settle(), undefined);
     assert.equal(calls.length, count + 2);
+    payload = {};
+    assert.equal(await settle(), undefined);
+    assert.equal(calls.length, count + 3);
+    assert.match(String(calls.at(-1)?.arguments.input), /A\.cs/);
   });
 
   await t.test("retains completed edits when the live server omits its hook despite Pi's registry", async () => {
