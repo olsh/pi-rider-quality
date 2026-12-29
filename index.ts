@@ -31,7 +31,7 @@ function readServers(dir: string): ObjectValue | undefined {
   } catch { return undefined; }
 }
 
-function hookEndpoint(name: string, raw: unknown): string | undefined {
+function toolEndpoint(name: string, raw: unknown, tool: string): string | undefined {
   const validated = validateMcpServerConfig(name, raw);
   if (validated.kind !== "http") return;
   const { config } = validated;
@@ -39,10 +39,10 @@ function hookEndpoint(name: string, raw: unknown): string | undefined {
   if (config.exposure !== undefined && (typeof config.exposure !== "string" || !exposures.has(config.exposure))) return;
   if (config.toolExposure !== undefined && (!tools || Object.values(tools).some(value => typeof value !== "string" || !exposures.has(value)))) return;
   // Match Pi's precedence: an exact override, then the first matching wildcard, then server exposure.
-  const hookExposure = tools?.[hook] ?? Object.entries(tools ?? {}).find(([pattern]) =>
-    pattern.includes("*") && new RegExp(`^${pattern.split("*").map(part => part.replace(/[.*+?^${}()|[\]\\]/g, "\\$&")).join(".*")}$`).test(hook),
+  const exposure = tools?.[tool] ?? Object.entries(tools ?? {}).find(([pattern]) =>
+    pattern.includes("*") && new RegExp(`^${pattern.split("*").map(part => part.replace(/[.*+?^${}()|[\]\\]/g, "\\$&")).join(".*")}$`).test(tool),
   )?.[1] ?? config.exposure;
-  if (hookExposure === "hidden" || config.enabled === false || (config.headers && Object.keys(config.headers).length > 0) || config.auth || config.oauth || config.bearerTokenEnvVar) return;
+  if (exposure === "hidden" || config.enabled === false || (config.headers && Object.keys(config.headers).length > 0) || config.auth || config.oauth || config.bearerTokenEnvVar) return;
   const url = new URL(config.url);
   if (url.protocol === "http:" && ["localhost", "127.0.0.1", "[::1]"].includes(url.hostname) && !url.username && !url.password) return url.href;
 }
@@ -50,7 +50,7 @@ function hookEndpoint(name: string, raw: unknown): string | undefined {
 // Pi exposes discovered tool names, but not the associated clients. Snapshot endpoints at the
 // same session boundary where Pi loads MCP configuration. A freshly read URL is not necessarily
 // the URL that offered the already-registered hook.
-function configuredEndpoints(pi: ExtensionAPI, ctx: ExtensionContext): Map<string, string> {
+function configuredEndpoints(pi: ExtensionAPI, ctx: ExtensionContext, tool = hook): Map<string, string> {
   const global = readServers(getAgentDir());
   const project = ctx.isProjectTrusted() ? readServers(join(ctx.cwd, CONFIG_DIR_NAME)) : undefined;
   const registered = pi.getMcpServers();
@@ -64,8 +64,8 @@ function configuredEndpoints(pi: ExtensionAPI, ctx: ExtensionContext): Map<strin
     if (override && (!base || Object.keys(local).some(key => !["enabled", "exposure", "toolExposure"].includes(key)))) continue;
     const fileConfig = override ? { ...base, ...local } : local ?? base;
     const registeredConfig = registered.find(s => s.name === name)?.config;
-    const url = hookEndpoint(name, fileConfig ?? registeredConfig);
-    if (fileConfig && registeredConfig && url !== hookEndpoint(name, registeredConfig)) continue;
+    const url = toolEndpoint(name, fileConfig ?? registeredConfig, tool);
+    if (fileConfig && registeredConfig && url !== toolEndpoint(name, registeredConfig, tool)) continue;
     if (url) endpoints.set(name, url);
   }
   return endpoints;
@@ -164,13 +164,18 @@ async function workspaceFiles(cwd: string, paths: string[]): Promise<string[]> {
   return [...files].sort();
 }
 
-async function linkedCheckout(cwd: string): Promise<string | undefined> {
+async function linkedCheckout(cwd: string): Promise<string | null | undefined> {
   // A Git file marks a linked checkout (also used by submodules). This is only a routing
   // boundary: never resolve the Git file to the primary checkout or use it to track edits.
   for (let dir = cwd; ; dir = dirname(dir)) {
-    const marker = await stat(join(dir, ".git")).catch(() => undefined);
-    if (marker?.isFile()) return dir;
-    if (marker || dir === dirname(dir)) return;
+    try {
+      const marker = await stat(join(dir, ".git"));
+      return marker.isFile() ? dir : marker.isDirectory() ? undefined : null;
+    } catch (error) {
+      // An unreadable marker is not evidence that this directory belongs to the parent.
+      if ((error as NodeJS.ErrnoException)?.code !== "ENOENT") return null;
+    }
+    if (dir === dirname(dir)) return;
   }
 }
 
@@ -428,31 +433,33 @@ export default function (pi: ExtensionAPI): void {
     if (name) return { name, url: new URL(sessionEndpoints.get(name)!) };
   }
 
+  async function verifyLinkedProject(client: McpClient, ctx: ExtensionContext, cwd: string, checkout: string, endpoint: { name: string; url: URL }) {
+    const treeTool = `mcp__${endpoint.name}__${projectTree}`;
+    const canProbe = () => configuredEndpoints(pi, ctx, projectTree).get(endpoint.name) === endpoint.url.href &&
+      pi.getAllTools().some(tool => tool.name === treeTool && tool.exposure !== "hidden");
+    if (!canProbe()) return false;
+    const project = await riderProjectDir(client, cwd, ctx.signal);
+    const current = activeEndpoint(ctx);
+    if (current?.name !== endpoint.name || current.url.href !== endpoint.url.href || !canProbe()) return false;
+    if (project === checkout || project?.startsWith(`${checkout}${sep}`)) return true;
+    if (project !== undefined && ctx.hasUI && !projectNoticeShown) {
+      projectNoticeShown = true;
+      ctx.ui.notify("Rider Quality Hook skipped: open this worktree's solution in Rider, not just the main checkout.", "warning");
+    }
+    return false;
+  }
+
   async function connectWorkspace(url: URL, ctx: ExtensionContext, cwd: string) {
     const checkout = await linkedCheckout(cwd);
+    if (checkout === null) return;
     const endpoint = activeEndpoint(ctx);
     if (endpoint?.url.href !== url.href) return;
     const client = await connectRider(url, ctx.signal);
     if (!client) return;
-    const stillActive = () => {
-      const current = activeEndpoint(ctx);
-      return current?.name === endpoint.name && current.url.href === url.href;
-    };
     try {
-      if (stillActive()) {
-        if (!checkout) return client;
-        const treeTool = `mcp__${endpoint.name}__${projectTree}`;
-        if (pi.getAllTools().some(tool => tool.name === treeTool && tool.exposure !== "hidden")) {
-          const project = await riderProjectDir(client, cwd, ctx.signal);
-          if (stillActive()) {
-            if (project === checkout || project?.startsWith(`${checkout}${sep}`)) return client;
-            if (project !== undefined && ctx.hasUI && !projectNoticeShown) {
-              projectNoticeShown = true;
-              ctx.ui.notify("Rider Quality Hook skipped: open this worktree's solution in Rider, not just the main checkout.", "warning");
-            }
-          }
-        }
-      }
+      const current = activeEndpoint(ctx);
+      if (current?.name === endpoint.name && current.url.href === url.href &&
+          (!checkout || await verifyLinkedProject(client, ctx, cwd, checkout, endpoint))) return client;
     } catch {
       // Don't run a mutating hook if the selected project could not be verified.
     }

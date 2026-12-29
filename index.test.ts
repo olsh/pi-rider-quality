@@ -1,7 +1,8 @@
 import assert from "node:assert/strict";
-import { mkdtemp, mkdir, realpath, rm, writeFile } from "node:fs/promises";
+import fs, { mkdtemp, mkdir, realpath, rm, writeFile } from "node:fs/promises";
 import { createServer } from "node:http";
 import { once } from "node:events";
+import { syncBuiltinESMExports } from "node:module";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { test } from "node:test";
@@ -614,7 +615,8 @@ test("Rider Quality Hook lifecycle and full MCP feedback", async t => {
     const worktree = join(main, ".worktrees", "feature");
     await mkdir(join(worktree, "src"), { recursive: true });
     const worktreeCwd = await realpath(join(worktree, "src"));
-    await writeFile(join(worktree, ".git"), `gitdir: ${join(main, ".git", "worktrees", "feature")}\n`);
+    const marker = join(worktree, ".git");
+    await writeFile(marker, `gitdir: ${join(main, ".git", "worktrees", "feature")}\n`);
     await writeFile(join(worktreeCwd, "A.cs"), "worktree fixture");
     const notices: string[] = [];
     const worktreeCtx: ExtensionContext = { ...ctx, cwd: worktreeCwd, hasUI: true, ui: { ...ctx.ui, notify: text => { notices.push(text); } } };
@@ -630,6 +632,37 @@ test("Rider Quality Hook lifecycle and full MCP feedback", async t => {
     assert.equal(await preflight(), undefined);
     assert.equal(projectProbes.length, 0);
     treeExposure = "deferred";
+
+    // Pi can still report a visible tool after the trusted worktree config hides it.
+    await mkdir(join(worktreeCwd, ".pi"));
+    const worktreeConfig = join(worktreeCwd, ".pi", "mcp.json");
+    riderProject = await realpath(worktree);
+    for (const toolExposure of [{ list_directory_tree: "hidden" }, { "list_directory_*": "hidden" }]) {
+      await writeFile(worktreeConfig, JSON.stringify({ mcpServers: { rider_mcp: { toolExposure } } }));
+      assert.equal(await preflight(), undefined);
+      assert.equal(projectProbes.length, 0);
+      assert.equal(calls.length, count);
+    }
+    await rm(worktreeConfig);
+
+    const realStat = fs.stat;
+    fs.stat = new Proxy(realStat, {
+      apply(target, thisArg, args) {
+        if (args[0] === marker) return Promise.reject(Object.assign(new Error("Unreadable checkout marker"), { code: "EACCES" }));
+        return Reflect.apply(target, thisArg, args);
+      },
+    });
+    syncBuiltinESMExports();
+    try {
+      const requestCount = requests.length;
+      assert.equal(await preflight(), undefined);
+      assert.equal(requests.length, requestCount); // Never fall through to the parent checkout.
+    } finally {
+      fs.stat = realStat;
+      syncBuiltinESMExports();
+    }
+
+    riderProject = undefined;
     assert.equal(await finish(), undefined); // No usable project root: fail closed, silently.
     assert.deepEqual(notices, []);
 
