@@ -21,6 +21,16 @@ Runs JetBrains Rider’s native Quality Hook on batches of successful Pi `edit` 
    Use `~/.pi/agent/mcp.json` or a trusted project’s `.pi/mcp.json`. `/mcp` should show Rider connected and offering `post_edit_quality_check`. Use the HTTP URL, not Rider’s stdio launcher; the extension never starts Rider or an MCP server. Reload Pi after changing the Rider endpoint.
 3. With Pi 1.8.0 and Node.js 22.19+ (24 LTS recommended), run `npm ci` and `pi install .` from this checkout. Start Pi in the open solution. If you use `--extension`, pass the directory (`pi -e /path/to/pi-rider-quality`), not a copy of `index.ts` by itself.
 
+### Git worktrees
+
+Rider 2026.3 can [create and open Git worktrees natively](https://www.jetbrains.com/help/rider/Use-Git-worktrees.html). Use **Git → New Worktree → Create and Open Worktree**, or use **Git → Worktrees → Open Worktree** for a checkout created outside Rider. These actions open the worktree as a separate project; the MCP server does not open it on Pi’s behalf.
+
+Open the solution **from the worktree** in Rider and start Pi in that worktree. Opening the main checkout alone is not enough: Rider rejects a sibling worktree it hasn't opened, and it can mistake a nested worktree for a directory in the main solution. For linked checkouts the extension uses Rider’s read-only `list_directory_tree` tool to verify the selected project before running the hook; leave that tool available in `/mcp` too. If Rider selects another checkout or rejects the worktree, Pi shows one UI notice per session and skips the check without blocking the commit or adding model context.
+
+Pi reads `.pi/mcp.json` from its own working directory, not from the main checkout. If you use a project-local Rider entry or enable override, make sure it is present in the worktree and that you trust that directory in Pi. `/mcp` should show Rider connected in that session.
+
+### Checks and feedback
+
 By default Pi sees Rider’s warnings and errors but filters out weak warnings. Weak warnings alone do not defer a commit or request another turn. Set `PI_RIDER_QUALITY=error` to request errors only, or `PI_RIDER_QUALITY=off` to disable the extension without disabling Rider’s other MCP tools. Start a new Pi process after changing this value.
 
 Before a literal `git commit` in a Pi `bash` or `powershell` call (including `git add … && git commit …`), the extension checks the pending files. Diagnostics or Rider changes defer that command so the agent can review the findings, re-read and restage affected files, and retry. The report is delivered once; retries without more edits aren’t checked again. If the commit shares a parallel tool batch with pending `edit` or `write` calls, run it separately after the edits finish. Nested tool calls should await edits before committing; an edit that would race an already-preflighted commit is deferred and can be retried separately. This is a Pi tool guard, not a Git hook: it does not inspect arbitrary scripts, SSH commands, or Git aliases.

@@ -1,5 +1,5 @@
 import assert from "node:assert/strict";
-import { mkdtemp, mkdir, rm, writeFile } from "node:fs/promises";
+import { mkdtemp, mkdir, realpath, rm, writeFile } from "node:fs/promises";
 import { createServer } from "node:http";
 import { once } from "node:events";
 import { tmpdir } from "node:os";
@@ -35,6 +35,8 @@ test("Rider Quality Hook lifecycle and full MCP feedback", async t => {
   let isError = false;
   let unavailable = false;
   let offersHook = true;
+  let riderProject: string | null | undefined;
+  const projectProbes: Record<string, unknown>[] = [];
   let dropResponse: "changed" | "unchanged" | undefined;
   const requests: string[] = [];
   const server = createServer(async (req, res) => {
@@ -48,7 +50,16 @@ test("Rider Quality Hook lifecycle and full MCP feedback", async t => {
       if (unavailable) { res.writeHead(503).end(); return; }
       result = { protocolVersion: "2025-11-25", serverInfo: { name: "JetBrains Rider MCP Server", version: "2026.3.0.2" }, capabilities: { tools: {} } };
     } else if (request.method === "tools/list") {
-      result = { tools: offersHook ? [{ name: "post_edit_quality_check", inputSchema: { type: "object" } }] : [] };
+      result = { tools: ["list_directory_tree", ...(offersHook ? ["post_edit_quality_check"] : [])].map(name => ({ name, inputSchema: { type: "object" } })) };
+    } else if (request.method === "tools/call" && request.params.name === "list_directory_tree") {
+      const args = request.params.arguments;
+      projectProbes.push(args);
+      if (riderProject === null) {
+        result = { isError: true, content: [{ type: "text", text: `\`rootFolder\`=\`${args.rootFolder}\` doesn't correspond to any open project.\n Currently open projects: {"projects":[]}` }] };
+      } else {
+        const listing = { traversedDirectory: ".", tree: riderProject ? `${riderProject}/\n` : "", errors: [] };
+        result = { structuredContent: listing, content: [{ type: "text", text: JSON.stringify(listing) }] };
+      }
     } else if (request.method === "tools/call") {
       calls.push(request.params);
       if (dropResponse) {
@@ -79,12 +90,16 @@ test("Rider Quality Hook lifecycle and full MCP feedback", async t => {
   }
 
   let exposure: string | undefined = "deferred";
+  let treeExposure = "deferred";
   let registeredUrl: string | undefined;
   let trusted = true;
   const handlers = new Map<string, (event: unknown, ctx: ExtensionContext) => unknown>();
   const pi = {
     on: (name: string, handler: (event: unknown, ctx: ExtensionContext) => unknown) => { handlers.set(name, handler); },
-    getAllTools: () => exposure ? [{ name: "mcp__rider_mcp__post_edit_quality_check", exposure }] : [],
+    getAllTools: () => [
+      ...(exposure ? [{ name: "mcp__rider_mcp__post_edit_quality_check", exposure }] : []),
+      { name: "mcp__rider_mcp__list_directory_tree", exposure: treeExposure },
+    ],
     getMcpServers: () => registeredUrl ? [{ name: "rider_mcp", config: { url: registeredUrl } }] : [],
   } as unknown as ExtensionAPI;
   extension(pi);
@@ -590,6 +605,54 @@ test("Rider Quality Hook lifecycle and full MCP feedback", async t => {
     assert.match(content, /Re-read the checked files before editing them again: A\.cs, B\.cs/);
     assert.match(content, /Review and restage the affected files/);
     assert.doesNotMatch(content, /Rider changed:|Formatter diff:/);
+  });
+
+  await t.test("verifies Rider's project before checking a linked worktree", async () => {
+    assert.equal(projectProbes.length, 0); // Ordinary checkouts do not need this probe.
+    const main = await realpath(cwd);
+    await mkdir(join(main, ".git"));
+    const worktree = join(main, ".worktrees", "feature");
+    await mkdir(join(worktree, "src"), { recursive: true });
+    const worktreeCwd = await realpath(join(worktree, "src"));
+    await writeFile(join(worktree, ".git"), `gitdir: ${join(main, ".git", "worktrees", "feature")}\n`);
+    await writeFile(join(worktreeCwd, "A.cs"), "worktree fixture");
+    const notices: string[] = [];
+    const worktreeCtx: ExtensionContext = { ...ctx, cwd: worktreeCwd, hasUI: true, ui: { ...ctx.ui, notify: text => { notices.push(text); } } };
+    const emit = (name: string, event: unknown) => handlers.get(name)?.(event, worktreeCtx);
+    const preflight = () => emit("tool_call", { toolName: "bash", toolCallId: `shell-${++shellId}`, input: { command: "git commit -m worktree" } });
+    const finish = () => emit("agent_before_settle", { entries: [], outcome: "completed" });
+    emit("agent_settled", {});
+    emit("session_start", { reason: "startup" });
+    emit("tool_result", { toolName: "write", input: { path: "A.cs" } });
+    const count = calls.length;
+
+    treeExposure = "hidden";
+    assert.equal(await preflight(), undefined);
+    assert.equal(projectProbes.length, 0);
+    treeExposure = "deferred";
+    assert.equal(await finish(), undefined); // No usable project root: fail closed, silently.
+    assert.deepEqual(notices, []);
+
+    riderProject = main;
+    assert.equal(await preflight(), undefined);
+    assert.deepEqual(projectProbes.at(-1), { rootFolder: worktreeCwd, directoryPath: ".", maxDepth: 1 });
+    assert.equal(await finish(), undefined);
+    riderProject = null;
+    assert.equal(await finish(), undefined);
+    assert.equal(calls.length, count);
+    assert.equal(notices.length, 1);
+    assert.match(notices[0], /open this worktree's solution in Rider/);
+    assert.equal(emit("turn_end", { entries: [] }), undefined);
+
+    riderProject = await realpath(worktree);
+    payload = hookOutput("Rider post-edit check: 1 fixable warning(s) found.\n- src/A.cs:1 [WARNING] Worktree diagnostic");
+    assert.equal((await preflight() as ToolCallEventResult | undefined)?.block, true);
+    assert.equal(calls.length, count + 1);
+    assert.equal(calls.at(-1)?.arguments.rootFolder, worktreeCwd);
+    const file = join(worktreeCwd, "A.cs").replaceAll("\\", "/");
+    assert.equal(calls.at(-1)?.arguments.input, `*** Begin Patch\n*** Update File: ${file}\n@@\n context\n*** End Patch`);
+    assert.match(report(emit("turn_end", { entries: [priorEntry] }) as TurnEndEventResult | undefined), /A\.cs:\n- 1 \[WARNING\] Worktree diagnostic/);
+    assert.equal(await finish(), undefined);
   });
 
   await t.test("off registers no hooks", () => {

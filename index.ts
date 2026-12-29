@@ -2,12 +2,13 @@ import { createHash } from "node:crypto";
 import { createReadStream, readFileSync } from "node:fs";
 import { realpath, stat } from "node:fs/promises";
 import { homedir } from "node:os";
-import { isAbsolute, join, relative, resolve, sep } from "node:path";
+import { dirname, isAbsolute, join, relative, resolve, sep } from "node:path";
 import { fileURLToPath } from "node:url";
 import { CONFIG_DIR_NAME, getAgentDir, type ExtensionAPI, type ExtensionContext, type ToolCallEventResult } from "@earendil-works/pi-coding-agent";
 import { McpClient, StreamableHttpTransport, validateMcpServerConfig, type CallToolResult } from "@earendil-works/pi-mcp";
 
 const hook = "post_edit_quality_check";
+const projectTree = "list_directory_tree";
 const servers = ["rider_mcp", "rider"];
 const exposures = new Set(["codemode", "codemode-deferred", "deferred", "direct", "hidden"]);
 const customType = "rider-quality";
@@ -161,6 +162,27 @@ async function workspaceFiles(cwd: string, paths: string[]): Promise<string[]> {
     if ((await stat(file).catch(() => undefined))?.isFile()) files.add(file);
   }
   return [...files].sort();
+}
+
+async function linkedCheckout(cwd: string): Promise<string | undefined> {
+  // A Git file marks a linked checkout (also used by submodules). This is only a routing
+  // boundary: never resolve the Git file to the primary checkout or use it to track edits.
+  for (let dir = cwd; ; dir = dirname(dir)) {
+    const marker = await stat(join(dir, ".git")).catch(() => undefined);
+    if (marker?.isFile()) return dir;
+    if (marker || dir === dirname(dir)) return;
+  }
+}
+
+async function riderProjectDir(client: McpClient, cwd: string, signal?: AbortSignal): Promise<string | null | undefined> {
+  // Rider can resolve rootFolder to an open ancestor. A depth-one listing of '.' returns only
+  // the selected project's absolute directory; depth zero omits even that directory.
+  const result = await client.callTool(projectTree, { rootFolder: cwd, directoryPath: ".", maxDepth: 1 }, { signal, timeoutMs: 3_000 });
+  const text = result.content.find(block => block.type === "text")?.text;
+  if (result.isError) return text && /^`rootFolder`=`.+` doesn't correspond to any open project\./.test(text) ? null : undefined;
+  const response = object(result.structuredContent) ?? (text === undefined ? undefined : parse(text));
+  const root = response?.traversedDirectory === "." && typeof response.tree === "string" ? response.tree.split(/\r?\n/, 1)[0] : "";
+  if (isAbsolute(root)) return realpath(root).catch(() => undefined);
 }
 
 function matchFile(path: string, paths: readonly string[]): string | undefined {
@@ -390,19 +412,51 @@ export default function (pi: ExtensionAPI): void {
   // A reservation without a check is probed only if a nested edit actually collides with it.
   const commits = new Map<string, Promise<boolean | undefined> | undefined>();
   let sessionEndpoints = new Map<string, string>();
+  let projectNoticeShown = false;
   let commitCheck: Promise<{ block?: ToolCallEventResult; ready?: boolean }> | undefined;
   let commitFeedback: string | undefined;
   let nestedEditDeferred = false;
   const nestedEditNotice = "A nested edit/write was not run because a Git commit was in flight. Retry the edit separately.";
   const message = (content: string) => ({ type: "custom_message" as const, customType, content, display: false });
 
-  function activeEndpoint(ctx: ExtensionContext): URL | undefined {
+  function activeEndpoint(ctx: ExtensionContext) {
     if (!sessionEndpoints.size || ctx.signal?.aborted) return;
     const available = availableServers(pi);
     if (!available.length) return;
     const current = configuredEndpoints(pi, ctx);
     const name = available.find(server => current.has(server) && current.get(server) === sessionEndpoints.get(server));
-    if (name) return new URL(sessionEndpoints.get(name)!);
+    if (name) return { name, url: new URL(sessionEndpoints.get(name)!) };
+  }
+
+  async function connectWorkspace(url: URL, ctx: ExtensionContext, cwd: string) {
+    const checkout = await linkedCheckout(cwd);
+    const endpoint = activeEndpoint(ctx);
+    if (endpoint?.url.href !== url.href) return;
+    const client = await connectRider(url, ctx.signal);
+    if (!client) return;
+    const stillActive = () => {
+      const current = activeEndpoint(ctx);
+      return current?.name === endpoint.name && current.url.href === url.href;
+    };
+    try {
+      if (stillActive()) {
+        if (!checkout) return client;
+        const treeTool = `mcp__${endpoint.name}__${projectTree}`;
+        if (pi.getAllTools().some(tool => tool.name === treeTool && tool.exposure !== "hidden")) {
+          const project = await riderProjectDir(client, cwd, ctx.signal);
+          if (stillActive()) {
+            if (project === checkout || project?.startsWith(`${checkout}${sep}`)) return client;
+            if (project !== undefined && ctx.hasUI && !projectNoticeShown) {
+              projectNoticeShown = true;
+              ctx.ui.notify("Rider Quality Hook skipped: open this worktree's solution in Rider, not just the main checkout.", "warning");
+            }
+          }
+        }
+      }
+    } catch {
+      // Don't run a mutating hook if the selected project could not be verified.
+    }
+    await client.close().catch(() => {});
   }
 
   async function checkPending(url: URL, ctx: ExtensionContext) {
@@ -413,21 +467,16 @@ export default function (pi: ExtensionAPI): void {
     const cwd = await realpath(ctx.cwd).catch(() => ctx.cwd);
     const files = await workspaceFiles(cwd, paths);
     if (!files.length) { consume(); return null; }
-    if (activeEndpoint(ctx)?.href !== url.href) return;
-    const client = await connectRider(url, ctx.signal);
-    if (!client) return;
-    if (activeEndpoint(ctx)?.href !== url.href) {
-      await client.close().catch(() => {});
-      return;
-    }
-    return check(client, cwd, files, minSeverity, consume, ctx.signal);
+    const client = await connectWorkspace(url, ctx, cwd);
+    if (client) return check(client, cwd, files, minSeverity, consume, ctx.signal);
   }
 
   async function hookAvailable(url: URL, ctx: ExtensionContext) {
-    const client = await connectRider(url, ctx.signal);
+    const cwd = await realpath(ctx.cwd).catch(() => ctx.cwd);
+    const client = await connectWorkspace(url, ctx, cwd);
     if (!client) return false;
     await client.close().catch(() => {});
-    return activeEndpoint(ctx)?.href === url.href;
+    return activeEndpoint(ctx)?.url.href === url.href;
   }
 
   async function beforeCommit(url: URL, ctx: ExtensionContext): Promise<{ block?: ToolCallEventResult; ready?: boolean }> {
@@ -454,7 +503,10 @@ export default function (pi: ExtensionAPI): void {
     nestedEditDeferred = false;
   }
 
-  pi.on("session_start", (_event, ctx) => { sessionEndpoints = configuredEndpoints(pi, ctx); });
+  pi.on("session_start", (_event, ctx) => {
+    sessionEndpoints = configuredEndpoints(pi, ctx);
+    projectNoticeShown = false;
+  });
 
   pi.on("message_end", event => {
     if (!sessionEndpoints.size || event.message.role !== "assistant") return;
@@ -479,14 +531,14 @@ export default function (pi: ExtensionAPI): void {
 
   pi.on("tool_call", async (event, ctx) => {
     if (event.parentToolCallId && isEdit(event.toolName) && commits.size) {
-      const url = activeEndpoint(ctx);
+      const url = activeEndpoint(ctx)?.url;
       if (!url) return;
       // Later nested edits can't race a preflighted commit. Decide at preflight; waiting for
       // shell completion would deadlock when the shell can't start until the parent tool ends.
       let probe: Promise<boolean> | undefined;
       const earlier = [...commits].filter(([id]) => !event.toolCallId.startsWith(`${id}/`));
       const live = await Promise.all(earlier.map(async ([, checked]) => (await checked) ?? (probe ??= hookAvailable(url, ctx))));
-      if (earlier.some(([id], i) => live[i] && commits.has(id)) && activeEndpoint(ctx)?.href === url.href) {
+      if (earlier.some(([id], i) => live[i] && commits.has(id)) && activeEndpoint(ctx)?.url.href === url.href) {
         nestedEditDeferred = true;
         return { block: true, reason: nestedEditNotice };
       }
@@ -494,7 +546,7 @@ export default function (pi: ExtensionAPI): void {
     }
     if (!sessionEndpoints.size || (event.toolName !== "bash" && event.toolName !== "powershell")) return;
     if (typeof event.input.command !== "string" || !hasGitCommit(event.input.command, event.toolName === "powershell")) return;
-    const url = activeEndpoint(ctx);
+    const url = activeEndpoint(ctx)?.url;
     if (!url) return;
     if (!commitCheck && (unfinishedEdits.size || modified.size)) {
       // Share a deferral across sibling commits (including nested calls), but don't reuse a
@@ -522,7 +574,7 @@ export default function (pi: ExtensionAPI): void {
 
   pi.on("agent_before_settle", async (event, ctx) => {
     if (!modified.size || event.outcome !== "completed") return;
-    const url = activeEndpoint(ctx);
+    const url = activeEndpoint(ctx)?.url;
     if (!url) return;
     const result = (await checkPending(url, ctx))?.feedback;
     if (!result) return;
